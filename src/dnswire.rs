@@ -169,12 +169,23 @@ pub fn parse(m: &[u8], id: u16) -> Result<Reply> {
     })
 }
 
-/// ask `server` (port 53) directly
+/// ask `server` (port 53) directly, no recursion (authoritative servers)
 pub fn query(server: IpAddr, name: &str, qtype: u16) -> Result<Reply> {
+    query_flags(server, name, qtype, 0, 0)
+}
+
+/// ask a recursive resolver (RD), `cd`: DNSSEC checking disabled
+pub fn query_recursive(server: IpAddr, name: &str, qtype: u16, cd: bool) -> Result<Reply> {
+    query_flags(server, name, qtype, 0x01, if cd { 0x10 } else { 0 })
+}
+
+fn query_flags(server: IpAddr, name: &str, qtype: u16, f2: u8, f3: u8) -> Result<Reply> {
     let mut idb = [0u8; 2];
     getrandom::getrandom(&mut idb).ok();
     let id = u16::from_be_bytes(idb);
-    let q = build_query(id, name, qtype)?;
+    let mut q = build_query(id, name, qtype)?;
+    q[2] |= f2;
+    q[3] |= f3;
     let addr = SocketAddr::new(server, 53);
     let bind = if server.is_ipv4() {
         "0.0.0.0:0"

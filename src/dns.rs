@@ -1,8 +1,9 @@
 //! DNS-01: which credentials a provider needs, and a check of the public DNS (with CNAME
 //! delegation to another zone) before the certificate is requested (lego does the challenge).
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub struct Provider {
@@ -128,10 +129,24 @@ impl Finding {
     }
 }
 
+// by IP address: the local resolver may be NetBird's (or any VPN's) and must not be asked,
+// not even for the resolvers' own names. Both certificates cover the IP address.
 const RESOLVERS: [(&str, &str); 2] = [
-    ("Cloudflare", "https://cloudflare-dns.com/dns-query"),
-    ("Google", "https://dns.google/resolve"),
+    ("Cloudflare", "https://1.1.1.1/dns-query"),
+    ("Google", "https://8.8.8.8/resolve"),
 ];
+
+/// the same resolvers on port 53, used when DNS over HTTPS does not get through
+fn resolver_ips(url: &str) -> [IpAddr; 2] {
+    if url.contains("8.8.8.8") {
+        [IpAddr::from([8, 8, 8, 8]), IpAddr::from([8, 8, 4, 4])]
+    } else {
+        [IpAddr::from([1, 1, 1, 1]), IpAddr::from([1, 0, 0, 1])]
+    }
+}
+
+/// set once DNS over HTTPS failed: from then on port 53 only
+static NO_DOH: AtomicBool = AtomicBool::new(false);
 const MAX_HOPS: usize = 8;
 
 #[derive(Debug, Deserialize)]
@@ -152,8 +167,58 @@ struct DohRecord {
     data: String,
 }
 
-/// DNS over HTTPS, JSON API. `cd`: DNSSEC checking disabled
+/// ask a public resolver: DNS over HTTPS, or port 53 if HTTPS does not get through.
+/// `cd`: DNSSEC checking disabled
 fn doh(url: &str, name: &str, rtype: &str, cd: bool) -> Result<DohAnswer> {
+    if !NO_DOH.load(Ordering::Relaxed) {
+        match doh_https(url, name, rtype, cd) {
+            Ok(a) => return Ok(a),
+            Err(e) => {
+                NO_DOH.store(true, Ordering::Relaxed);
+                eprintln!("note: DNS over HTTPS failed ({e:#}), asking the resolvers on port 53");
+            }
+        }
+    }
+    doh_udp(url, name, rtype, cd)
+}
+
+fn doh_udp(url: &str, name: &str, rtype: &str, cd: bool) -> Result<DohAnswer> {
+    let qtype = match rtype {
+        "A" => dnswire::A,
+        "AAAA" => dnswire::AAAA,
+        "NS" => dnswire::NS,
+        "CNAME" => CNAME,
+        "SOA" => dnswire::SOA,
+        "TXT" => TXT,
+        other => bail!("record type {other}"),
+    };
+    let conv = |v: Vec<dnswire::Rr>| -> Vec<DohRecord> {
+        v.into_iter()
+            .map(|rr| DohRecord {
+                name: norm(&rr.name),
+                rtype: rr.rtype,
+                data: rr.data,
+            })
+            .collect()
+    };
+    let mut last = None;
+    for ip in resolver_ips(url) {
+        match dnswire::query_recursive(ip, name, qtype, cd) {
+            Ok(r) => {
+                return Ok(DohAnswer {
+                    status: r.rcode,
+                    answer: conv(r.answers),
+                    authority: conv(r.authority),
+                })
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow!("no resolver")))
+        .with_context(|| format!("DNS on port 53 ({url}): {name} {rtype}"))
+}
+
+fn doh_https(url: &str, name: &str, rtype: &str, cd: bool) -> Result<DohAnswer> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(10))
         .build();

@@ -88,7 +88,10 @@ ok   wiki.nb.example.org: no public A record (fine, it resolves inside NetBird)
 For every name of the chain (start, hop 1, hop 2, …) it shows:
 
 - the **zone** the name belongs to (SOA lookup), so you see which provider is responsible,
-- what **two public resolvers** (Cloudflare, Google; DNS over HTTPS) see, and whether they agree,
+- what **two public resolvers** (Cloudflare, Google; DNS over HTTPS) see, and whether they agree.
+  They are asked by IP address (1.1.1.1, 8.8.8.8), never through the local resolver: on a machine
+  with the NetBird client (or another VPN) that one answers the internal view. If HTTPS does not
+  get through, the same resolvers are asked on port 53.
 - what **every authoritative name server** of that zone answers right now (port 53; skipped
   with `--no-authoritative` or when port 53 is blocked, shown as `info … no answer`).
 
