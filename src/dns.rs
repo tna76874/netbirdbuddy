@@ -50,6 +50,11 @@ pub const PROVIDERS: &[Provider] = &[
         env: &["ALL_INKL_LOGIN", "ALL_INKL_PASSWORD"],
     },
     Provider {
+        name: "dode",
+        title: "Domain Offensive (do.de, API token)",
+        env: &["DODE_TOKEN"],
+    },
+    Provider {
         name: "desec",
         title: "deSEC",
         env: &["DESEC_TOKEN"],

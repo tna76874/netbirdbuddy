@@ -69,6 +69,9 @@ enum Cmd {
         /// renew now, even when it is still valid for more than 30 days
         #[arg(long)]
         force: bool,
+        /// lego with debug logging (every DNS query it makes)
+        #[arg(long)]
+        debug: bool,
     },
     /// DNS-01 helpers
     Dns {
@@ -245,9 +248,9 @@ fn run(cli: Cli) -> Result<()> {
             let _ = cfg;
             Ok(())
         }
-        Cmd::Cert { force } => {
+        Cmd::Cert { force, debug } => {
             let cfg = config::load(&dir)?;
-            cert::obtain(&dir, &cfg, runtime::detect()?, force)
+            cert::obtain(&dir, &cfg, runtime::detect()?, force, debug)
         }
         Cmd::Dns { cmd } => {
             match cmd {

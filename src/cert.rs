@@ -56,7 +56,13 @@ pub fn lego_args(cfg: &PeerConfig, force: bool) -> Vec<String> {
     a
 }
 
-pub fn obtain(project: &Path, cfg: &PeerConfig, rt: Runtime, force: bool) -> Result<()> {
+pub fn obtain(
+    project: &Path,
+    cfg: &PeerConfig,
+    rt: Runtime,
+    force: bool,
+    debug: bool,
+) -> Result<()> {
     let state = project.join(STATE_DIR);
     let lego_dir = state.join(LEGO_DIR);
     std::fs::create_dir_all(&lego_dir)?;
@@ -76,7 +82,10 @@ pub fn obtain(project: &Path, cfg: &PeerConfig, rt: Runtime, force: bool) -> Res
     }
     let lego_abs = std::fs::canonicalize(&lego_dir)?;
     let mut c = rt.command();
-    c.arg("run").arg("--rm");
+    // host network: lego only talks outwards (ACME, DNS resolvers, provider API). On the
+    // container bridge, DNS on port 53 can be dropped by host firewalls (a VPN client such as
+    // NetBird filters forwarded traffic) while HTTPS still works: lego then waits in silence.
+    c.arg("run").arg("--rm").arg("--network").arg("host");
     if tty {
         c.arg("-it");
     }
@@ -94,12 +103,17 @@ pub fn obtain(project: &Path, cfg: &PeerConfig, rt: Runtime, force: bool) -> Res
     if !manual {
         c.arg("--env-file").arg(&env_file);
     }
+    if debug {
+        // a root flag of lego: as environment variable it works after `run` as well
+        c.arg("-e").arg("LEGO_LOG_LEVEL=debug");
+    }
     c.arg(&cfg.images.lego).args(lego_args(cfg, force));
     if manual {
         println!(
             "lego shows a TXT record _acme-challenge.{}: create it at your DNS provider,\n\
-             wait until it is visible (netbirdbuddy dns check), then press Enter.\n\
-             Remove the record afterwards.",
+             wait until it is visible (netbirdbuddy dns check --txt <value>), then press Enter.\n\
+             Remove the record afterwards. lego first follows the CNAMEs (\"Found CNAME entry\");\n\
+             if nothing shows up within a minute: Ctrl+C, then netbirdbuddy cert --debug.",
             cfg.fqdn()
         );
     }
