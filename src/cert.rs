@@ -37,6 +37,9 @@ const FALLBACK_RESOLVERS: [&str; 6] = [
 pub struct LegoDns {
     pub resolvers: Vec<String>,
     pub tcp_only: bool,
+    /// authoritative name servers answer on port 53 from here: lego then checks the TXT
+    /// record only there (resolver caches can hold an old value for the whole TTL)
+    pub authoritative: bool,
     /// the local forwarder (DNS over HTTPS) when port 53 is blocked; runs until exit
     pub forwarder: Option<crate::dohfwd::Forwarder>,
 }
@@ -45,11 +48,19 @@ pub struct LegoDns {
 /// (checked with a real query through it)
 pub fn lego_dns(cfg: &PeerConfig) -> Result<LegoDns> {
     match probe_resolvers(cfg) {
-        Ok((resolvers, tcp_only)) => Ok(LegoDns {
-            resolvers,
-            tcp_only,
-            forwarder: None,
-        }),
+        Ok((resolvers, tcp_only)) => {
+            let authoritative = resolvers
+                .first()
+                .and_then(|r| r.parse::<std::net::SocketAddr>().ok())
+                .map(|r| authoritative_reachable(r, &cfg.hub.dns_domain))
+                .unwrap_or(false);
+            Ok(LegoDns {
+                resolvers,
+                tcp_only,
+                authoritative,
+                forwarder: None,
+            })
+        }
         Err(blocked) => {
             let f = crate::dohfwd::start()?;
             crate::dnswire::query_recursive_at(
@@ -69,13 +80,52 @@ pub fn lego_dns(cfg: &PeerConfig) -> Result<LegoDns> {
                  which relays over HTTPS (1.1.1.1, 8.8.8.8)",
                 f.addr
             );
+            let authoritative = authoritative_reachable(f.addr, &cfg.hub.dns_domain);
             Ok(LegoDns {
                 resolvers: vec![f.addr.to_string()],
                 tcp_only: false,
+                authoritative,
                 forwarder: Some(f),
             })
         }
     }
+}
+
+/// does an authoritative name server of the zone of `name` answer directly on port 53?
+/// (`resolver` finds the zone and its servers)
+fn authoritative_reachable(resolver: std::net::SocketAddr, name: &str) -> bool {
+    use crate::dnswire::{self, A, NS, SOA};
+    let Ok(r) = dnswire::query_recursive_at(resolver, name, SOA, false) else {
+        return false;
+    };
+    let Some(zone) = r
+        .answers
+        .iter()
+        .chain(r.authority.iter())
+        .find(|x| x.rtype == SOA)
+        .map(|x| x.name.clone())
+    else {
+        return false;
+    };
+    let Ok(ns) = dnswire::query_recursive_at(resolver, &zone, NS, false) else {
+        return false;
+    };
+    for n in ns.answers.iter().filter(|x| x.rtype == NS).take(2) {
+        let Ok(a) = dnswire::query_recursive_at(resolver, &n.data, A, false) else {
+            continue;
+        };
+        for ip in a
+            .answers
+            .iter()
+            .filter(|x| x.rtype == A)
+            .filter_map(|x| x.data.parse().ok())
+        {
+            if dnswire::query(ip, &zone, SOA).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// the resolvers lego can use from here: lego asks them on port 53 (UDP, TCP when truncated)
@@ -241,12 +291,22 @@ pub fn obtain(
     if tcp_only {
         c.arg("-e").arg("LEGO_EXPERIMENTAL_DNS_TCP_ONLY=true");
     }
+    if manual {
+        // a person edits the zone: give the record time to show up (lego polls meanwhile)
+        c.arg("-e").arg("MANUAL_PROPAGATION_TIMEOUT=900");
+        c.arg("-e").arg("MANUAL_POLLING_INTERVAL=10");
+    }
     if debug {
         // a root flag of lego: as environment variable it works after `run` as well
         c.arg("-e").arg("LEGO_LOG_LEVEL=debug");
     }
     c.arg(&cfg.images.lego)
         .args(lego_args(cfg, &resolvers, force));
+    if dns.authoritative {
+        // check the TXT record at the authoritative servers only: a resolver may serve an old
+        // value from its cache until the TTL runs out
+        c.arg("--dns.propagation.disable-rns");
+    }
     if manual {
         println!(
             "lego shows a TXT record _acme-challenge.{}: create it at your DNS provider,\n\
