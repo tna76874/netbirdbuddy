@@ -33,8 +33,10 @@ release's `SHA256SUMS`. `NETBIRDBUDDY_VERSION=v0.1.0` pins a version,
 cd my-compose-project
 netbirdbuddy init                 # wizard: service, port, profile, hub, DNS provider
 #   -> compose.netbird.yml, .netbirdbuddy/, <name>.peer-request.yml
-# send <name>.peer-request.yml to the admin of the hub, you get a setup key back
-netbirdbuddy setup-key            # stores it in .netbirdbuddy/netbird.env (0600)
+# send <name>.peer-request.yml to the admin of the hub
+#   hub admin: ./deploy <hub> peer <name>.peer-request.yml  -> handover file <name>.json
+netbirdbuddy setup-key --import <name>.json   # checks it fits, stores the key (0600)
+#   (or netbirdbuddy setup-key <KEY>)
 netbirdbuddy dns check            # is the zone ready for DNS-01?
 netbirdbuddy cert                 # Let's Encrypt certificate via lego
 netbirdbuddy up                   # docker compose up -d (with the overlay)

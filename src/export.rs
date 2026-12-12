@@ -144,7 +144,8 @@ pub fn render(cfg: &PeerConfig) -> anyhow::Result<String> {
     Ok(format!(
         "# NetBird peer request for {} – send this file to the admin of the hub.\n\
          # It contains no secrets. The admin creates the groups, policies and a setup key\n\
-         # and sends the key back:  netbirdbuddy setup-key <KEY>\n{}",
+         # and sends the key back. Hub admin (aeg-authentik-adsum): ./deploy <hub> peer <this file>\n\
+         # Peer: netbirdbuddy setup-key --import <name>.json  (or: netbirdbuddy setup-key <KEY>)\n{}",
         req.peer.fqdn,
         serde_yaml::to_string(&req)?
     ))

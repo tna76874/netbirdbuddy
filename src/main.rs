@@ -13,6 +13,7 @@ mod dohfwd;
 mod envfile;
 mod export;
 mod fsutil;
+mod handover;
 mod overlay;
 mod profile;
 mod project;
@@ -64,7 +65,13 @@ enum Cmd {
         stdout: bool,
     },
     /// Store the setup key the hub admin sent (asked for when omitted)
-    SetupKey { key: Option<String> },
+    SetupKey {
+        /// the key itself, or the hub's handover file <name>.json
+        key: Option<String>,
+        /// the hub's handover file (.state/peers/<hub>/<name>.json of `./deploy <hub> peer`)
+        #[arg(long, value_name = "FILE", conflicts_with = "key")]
+        import: Option<PathBuf>,
+    },
     /// Get or renew the certificate (DNS-01, lego container)
     Cert {
         /// renew now, even when it is still valid for more than 30 days
@@ -229,11 +236,18 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::SetupKey { key } => {
+        Cmd::SetupKey { key, import } => {
             let cfg = config::load(&dir)?;
-            let key = match key {
-                Some(k) => k,
-                None => ui::secret("setup key from the hub admin")?,
+            // a file given as key: take it as handover file
+            let import = import.or_else(|| {
+                key.as_ref()
+                    .filter(|k| k.ends_with(".json") && Path::new(k).is_file())
+                    .map(PathBuf::from)
+            });
+            let key = match (import, key) {
+                (Some(f), _) => handover::read(&f, &cfg)?,
+                (None, Some(k)) => k,
+                (None, None) => ui::secret("setup key from the hub admin")?,
             };
             let key = key.trim();
             if key.len() < 20 || key.contains(char::is_whitespace) {
@@ -643,7 +657,7 @@ fn finish(dir: &Path, cfg: &PeerConfig, a: &InitArgs) -> Result<()> {
     }
     println!("\nnext:");
     println!(
-        "  1. send {} to the hub admin, store the key: netbirdbuddy setup-key",
+        "  1. send {} to the hub admin; with the file you get back: netbirdbuddy setup-key --import <name>.json",
         req.display()
     );
     println!("  2. netbirdbuddy dns check && netbirdbuddy cert");
