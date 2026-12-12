@@ -108,7 +108,11 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
     }
     let mut nb_svc = vec![
         ("image", s(&image)),
-        ("hostname", s(&cfg.hostname)),
+        // never the peer's host name: the proxy shares this container's network and its
+        // /etc/hosts, and the host name usually equals the app's service name (adsum, wiki):
+        // `adsum` would then resolve to this container and the proxy answer 502 Bad Gateway.
+        // NetBird takes its name from NB_HOSTNAME.
+        ("hostname", s(&nb)),
         ("restart", s("unless-stopped")),
         ("env_file", seq([format!("{STATE_DIR}/{NETBIRD_ENV}")])),
         ("environment", map(env)),
@@ -287,6 +291,16 @@ networks:
         let doc: Value = serde_yaml::from_str(&out).unwrap();
         let nets = &doc["services"]["nb-wiki"]["networks"];
         assert!(nets.get("front").is_some(), "{out}");
+        // the proxy shares this container's /etc/hosts: its host name must not be the app's
+        // service name, or http://wiki:… points back at itself (502)
+        assert_eq!(
+            doc["services"]["nb-wiki"]["hostname"].as_str(),
+            Some("nb-wiki")
+        );
+        assert_eq!(
+            doc["services"]["nb-wiki"]["environment"]["NB_HOSTNAME"].as_str(),
+            Some("wiki")
+        );
     }
 
     #[test]
