@@ -171,12 +171,17 @@ pub fn parse(m: &[u8], id: u16) -> Result<Reply> {
 
 /// ask `server` (port 53) directly, no recursion (authoritative servers)
 pub fn query(server: IpAddr, name: &str, qtype: u16) -> Result<Reply> {
-    query_flags(server, name, qtype, 0, 0)
+    query_flags(SocketAddr::new(server, 53), name, qtype, 0, 0)
 }
 
 /// ask a recursive resolver (RD), `cd`: DNSSEC checking disabled
 pub fn query_recursive(server: IpAddr, name: &str, qtype: u16, cd: bool) -> Result<Reply> {
-    query_flags(server, name, qtype, 0x01, if cd { 0x10 } else { 0 })
+    query_recursive_at(SocketAddr::new(server, 53), name, qtype, cd)
+}
+
+/// the same at any address and port
+pub fn query_recursive_at(addr: SocketAddr, name: &str, qtype: u16, cd: bool) -> Result<Reply> {
+    query_flags(addr, name, qtype, 0x01, if cd { 0x10 } else { 0 })
 }
 
 /// the same over TCP only (some networks drop UDP to public resolvers)
@@ -189,14 +194,14 @@ pub fn query_recursive_tcp(server: IpAddr, name: &str, qtype: u16) -> Result<Rep
     query_tcp(SocketAddr::new(server, 53), &q, id).with_context(|| format!("{server} TCP port 53"))
 }
 
-fn query_flags(server: IpAddr, name: &str, qtype: u16, f2: u8, f3: u8) -> Result<Reply> {
+fn query_flags(addr: SocketAddr, name: &str, qtype: u16, f2: u8, f3: u8) -> Result<Reply> {
+    let server = addr.ip();
     let mut idb = [0u8; 2];
     getrandom::getrandom(&mut idb).ok();
     let id = u16::from_be_bytes(idb);
     let mut q = build_query(id, name, qtype)?;
     q[2] |= f2;
     q[3] |= f3;
-    let addr = SocketAddr::new(server, 53);
     let bind = if server.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -209,7 +214,7 @@ fn query_flags(server: IpAddr, name: &str, qtype: u16, f2: u8, f3: u8) -> Result
     for _ in 0..2 {
         sock.send_to(&q, addr)?;
         match sock.recv_from(&mut buf) {
-            Ok((n, from)) if from.ip() == server => {
+            Ok((n, from)) if from == addr => {
                 let truncated = buf.len() > 2 && buf[2] & 0x02 != 0;
                 if truncated {
                     return query_tcp(addr, &q, id);
@@ -223,7 +228,7 @@ fn query_flags(server: IpAddr, name: &str, qtype: u16, f2: u8, f3: u8) -> Result
     Err(last
         .map(anyhow::Error::from)
         .unwrap_or_else(|| anyhow::anyhow!("no reply")))
-    .with_context(|| format!("{server} port 53"))
+    .with_context(|| format!("{server} port {}", addr.port()))
 }
 
 fn query_tcp(addr: SocketAddr, q: &[u8], id: u16) -> Result<Reply> {

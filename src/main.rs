@@ -9,6 +9,7 @@ mod compose;
 mod config;
 mod dns;
 mod dnswire;
+mod dohfwd;
 mod envfile;
 mod export;
 mod fsutil;
@@ -324,11 +325,14 @@ fn run(cli: Cli) -> Result<()> {
                         bad |= f.level == dns::Level::Fail;
                     }
                     // lego asks resolvers on port 53, unlike this check (DNS over HTTPS)
-                    match cert::probe_resolvers(&cfg) {
-                        Ok((r, tcp)) => println!(
+                    match cert::lego_dns(&cfg) {
+                        Ok(d) if d.forwarder.is_some() => println!(
+                            "ok   lego: port 53 blocked here, cert relays its DNS over HTTPS (tested)"
+                        ),
+                        Ok(d) => println!(
                             "ok   lego can ask {}{}",
-                            r.join(", "),
-                            if tcp { " (TCP only)" } else { "" }
+                            d.resolvers.join(", "),
+                            if d.tcp_only { " (TCP only)" } else { "" }
                         ),
                         Err(e) => {
                             println!("FAIL {e:#}");

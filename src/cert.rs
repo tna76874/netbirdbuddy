@@ -33,6 +33,51 @@ const FALLBACK_RESOLVERS: [&str; 6] = [
     "149.112.112.112:53",
 ];
 
+/// how lego gets DNS from here
+pub struct LegoDns {
+    pub resolvers: Vec<String>,
+    pub tcp_only: bool,
+    /// the local forwarder (DNS over HTTPS) when port 53 is blocked; runs until exit
+    pub forwarder: Option<crate::dohfwd::Forwarder>,
+}
+
+/// public resolvers on port 53 if they answer, otherwise the local DNS-over-HTTPS forwarder
+/// (checked with a real query through it)
+pub fn lego_dns(cfg: &PeerConfig) -> Result<LegoDns> {
+    match probe_resolvers(cfg) {
+        Ok((resolvers, tcp_only)) => Ok(LegoDns {
+            resolvers,
+            tcp_only,
+            forwarder: None,
+        }),
+        Err(blocked) => {
+            let f = crate::dohfwd::start()?;
+            crate::dnswire::query_recursive_at(
+                f.addr,
+                &cfg.hub.dns_domain,
+                crate::dnswire::SOA,
+                false,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "{blocked:#}\nand DNS over HTTPS (1.1.1.1, 8.8.8.8) through the local forwarder \
+                     failed too: {e:#}"
+                )
+            })?;
+            println!(
+                "port 53 to public resolvers is blocked here: lego asks netbirdbuddy on {}, \
+                 which relays over HTTPS (1.1.1.1, 8.8.8.8)",
+                f.addr
+            );
+            Ok(LegoDns {
+                resolvers: vec![f.addr.to_string()],
+                tcp_only: false,
+                forwarder: Some(f),
+            })
+        }
+    }
+}
+
 /// the resolvers lego can use from here: lego asks them on port 53 (UDP, TCP when truncated)
 /// and waits in silence when they do not answer, so they are tried first. Returns the
 /// working resolvers and whether only TCP gets through.
@@ -52,18 +97,37 @@ pub fn probe_resolvers(cfg: &PeerConfig) -> Result<(Vec<String>, bool)> {
             .or_else(|_| r.parse())
             .ok()
     };
+    // all at once: a blocked resolver costs a timeout each
+    let results: Vec<(String, Result<()>, bool)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = candidates
+            .iter()
+            .filter_map(|r| ip(r).map(|a| (r.clone(), a)))
+            .map(|(r, a)| {
+                let probe = probe.clone();
+                sc.spawn(move || {
+                    let u = dnswire::query_recursive(a, &probe, dnswire::SOA, false).map(|_| ());
+                    let t =
+                        u.is_ok() || dnswire::query_recursive_tcp(a, &probe, dnswire::SOA).is_ok();
+                    (r, u, t)
+                })
+            })
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
     let mut udp = vec![];
+    let mut tcp = vec![];
     let mut failed = vec![];
-    for r in &candidates {
-        let Some(addr) = ip(r) else { continue };
-        match dnswire::query_recursive(addr, &probe, dnswire::SOA, false) {
-            Ok(_) => udp.push(r.clone()),
+    for (r, u, t) in results {
+        match u {
+            Ok(()) => udp.push(r.clone()),
             Err(e) => failed.push(format!("{r}: {e:#}")),
         }
-        if udp.len() == 2 {
-            break;
+        if t {
+            tcp.push(r);
         }
     }
+    udp.truncate(2);
+    tcp.truncate(2);
     if !udp.is_empty() {
         if !failed.is_empty() {
             println!(
@@ -78,16 +142,6 @@ pub fn probe_resolvers(cfg: &PeerConfig) -> Result<(Vec<String>, bool)> {
         }
         return Ok((udp, false));
     }
-    let mut tcp = vec![];
-    for r in &candidates {
-        let Some(addr) = ip(r) else { continue };
-        if dnswire::query_recursive_tcp(addr, &probe, dnswire::SOA).is_ok() {
-            tcp.push(r.clone());
-        }
-        if tcp.len() == 2 {
-            break;
-        }
-    }
     if !tcp.is_empty() {
         println!(
             "DNS resolvers: UDP port 53 is blocked from here, lego asks {} over TCP",
@@ -96,11 +150,8 @@ pub fn probe_resolvers(cfg: &PeerConfig) -> Result<(Vec<String>, bool)> {
         return Ok((tcp, true));
     }
     bail!(
-        "no public DNS resolver answers on port 53 (UDP or TCP) from this machine, so lego could \
-         not follow the CNAME or check the TXT record:\n  {}\n\
-         Something on the way intercepts DNS (router, VPN or NetBird DNS settings, firewall). \
-         Allow outgoing port 53 to one of them, set a reachable one in acme.resolvers of \
-         .netbirdbuddy/peer.yml, or run netbirdbuddy cert from another network.",
+        "no public DNS resolver answers on port 53 (UDP or TCP) from this machine \
+         (router, VPN or firewall blocks it):\n  {}",
         failed.join("\n  ")
     )
 }
@@ -185,7 +236,8 @@ pub fn obtain(
     if !manual {
         c.arg("--env-file").arg(&env_file);
     }
-    let (resolvers, tcp_only) = probe_resolvers(cfg)?;
+    let dns = lego_dns(cfg)?;
+    let (resolvers, tcp_only) = (dns.resolvers.clone(), dns.tcp_only);
     if tcp_only {
         c.arg("-e").arg("LEGO_EXPERIMENTAL_DNS_TCP_ONLY=true");
     }
