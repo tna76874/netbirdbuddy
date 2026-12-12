@@ -8,6 +8,7 @@ mod cert;
 mod compose;
 mod config;
 mod dns;
+mod dnswire;
 mod envfile;
 mod export;
 mod fsutil;
@@ -103,8 +104,15 @@ enum Cmd {
 enum DnsCmd {
     /// List the known DNS providers and their variables
     Providers,
-    /// Check the public DNS for the certificate of this peer
-    Check,
+    /// Check the DNS-01 chain of this peer hop by hop (CNAME delegation, name servers, DNSSEC)
+    Check {
+        /// a TXT value that must be visible now (during `cert` with provider manual)
+        #[arg(long)]
+        txt: Option<String>,
+        /// only ask the public resolvers, not the authoritative name servers (port 53)
+        #[arg(long)]
+        no_authoritative: bool,
+    },
     /// Enter the credentials of the DNS provider (.netbirdbuddy/acme.env)
     Credentials,
 }
@@ -147,9 +155,12 @@ struct InitArgs {
     /// Let's Encrypt account e-mail
     #[arg(long, env = "NETBIRDBUDDY_ACME_EMAIL")]
     acme_email: Option<String>,
-    /// lego DNS provider (cloudflare, hetzner, …, manual)
+    /// lego DNS provider (cloudflare, hetzner, …, manual) of the zone where the TXT record is written
     #[arg(long)]
     dns_provider: Option<String>,
+    /// CNAME delegation: target of _acme-challenge.<fqdn> in another zone ("" = none)
+    #[arg(long)]
+    acme_delegate: Option<String>,
     /// Let's Encrypt staging (test certificates)
     #[arg(long)]
     staging: bool,
@@ -247,12 +258,27 @@ fn run(cli: Cli) -> Result<()> {
                     println!("\nevery other lego provider works too: https://go-acme.github.io/lego/dns/");
                     Ok(())
                 }
-                DnsCmd::Check => {
+                DnsCmd::Check {
+                    txt,
+                    no_authoritative,
+                } => {
                     let cfg = config::load(&dir)?;
+                    let fqdn = cfg.fqdn();
+                    let findings = dns::check(&dns::CheckInput {
+                        fqdn: &fqdn,
+                        dns_domain: &cfg.hub.dns_domain,
+                        provider: &cfg.acme.provider,
+                        delegate: cfg.acme.delegate.as_deref(),
+                        txt: txt.as_deref(),
+                        authoritative: !no_authoritative,
+                    });
                     let mut bad = false;
-                    for f in dns::check(&cfg.fqdn(), &cfg.hub.dns_domain, &cfg.acme.provider) {
-                        println!("{} {}", if f.ok { "ok  " } else { "FAIL" }, f.text);
-                        bad |= !f.ok;
+                    for f in &findings {
+                        println!("{} {}", f.tag(), f.text);
+                        bad |= f.level == dns::Level::Fail;
+                    }
+                    if findings.iter().any(|f| f.level == dns::Level::Warn) && !bad {
+                        println!("\nwarnings only: the certificate may work; see docs/dns-01.md");
                     }
                     if bad {
                         bail!("DNS is not ready for the certificate");
@@ -423,6 +449,25 @@ fn init(dir: &Path, a: &InitArgs, preset: Option<&templates::Template>) -> Resul
         "e-mail for Let's Encrypt",
         a.contact.clone(),
     )?;
+    let challenge = format!("_acme-challenge.{hostname}.{dns_domain}");
+    let delegate = match &a.acme_delegate {
+        Some(d) if d.trim().is_empty() => None,
+        Some(d) => Some(d.trim().trim_end_matches('.').to_string()),
+        None if yes => None,
+        None => {
+            println!(
+                "DNS-01 writes a TXT record {challenge}. If you cannot write the zone of {dns_domain} \
+                 (it belongs to the hub), the hub admin can set once a CNAME from there to a name in \
+                 a zone of yours, e.g. {hostname}.acme.<your-domain>."
+            );
+            let d = ui::input(
+                "CNAME target in your zone (empty = no delegation)",
+                Some(String::new()),
+            )?;
+            let d = d.trim().trim_end_matches('.').to_string();
+            (!d.is_empty()).then_some(d)
+        }
+    };
     let provider = match &a.dns_provider {
         Some(p) => p.clone(),
         None if yes => bail!("--dns-provider is needed (netbirdbuddy dns providers)"),
@@ -436,7 +481,11 @@ fn init(dir: &Path, a: &InitArgs, preset: Option<&templates::Template>) -> Resul
                 "manual"
             ));
             items.push(format!("{:<14} another lego provider", "other"));
-            let i = ui::select("DNS provider of the zone (DNS-01)", &items, 0)?;
+            let zone_hint = match &delegate {
+                Some(d) => format!("DNS provider of the zone of {d} (DNS-01)"),
+                None => format!("DNS provider of the zone of {dns_domain} (DNS-01)"),
+            };
+            let i = ui::select(&zone_hint, &items, 0)?;
             if i < dns::PROVIDERS.len() {
                 dns::PROVIDERS[i].name.to_string()
             } else if i == dns::PROVIDERS.len() {
@@ -483,6 +532,7 @@ fn init(dir: &Path, a: &InitArgs, preset: Option<&templates::Template>) -> Resul
             provider,
             staging: a.staging,
             resolvers: vec!["1.1.1.1:53".into(), "9.9.9.9:53".into()],
+            delegate,
         },
         egress,
         images: config::Images::default(),

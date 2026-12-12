@@ -66,6 +66,11 @@ pub struct Acme {
     /// Resolvers for the propagation check
     #[serde(default = "default_resolvers")]
     pub resolvers: Vec<String>,
+    /// CNAME delegation: _acme-challenge.<fqdn> is a CNAME to this name in another zone
+    /// (e.g. one you control), and the provider writes the TXT record there. The hub admin
+    /// creates the CNAME once (it is in the peer request). lego follows the CNAME.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<String>,
 }
 
 fn default_resolvers() -> Vec<String> {
@@ -196,6 +201,17 @@ impl PeerConfig {
             bail!("acme.email is not an e-mail address");
         }
         check_label("acme.provider", &self.acme.provider)?;
+        if let Some(d) = &self.acme.delegate {
+            check_dns_name(d.trim_end_matches('.')).context("acme.delegate")?;
+            if d.trim_end_matches('.')
+                .eq_ignore_ascii_case(&format!("_acme-challenge.{}", self.fqdn()))
+            {
+                bail!(
+                    "acme.delegate must be the CNAME target, not _acme-challenge.{} itself",
+                    self.fqdn()
+                );
+            }
+        }
         if self.acme.resolvers.is_empty() {
             bail!("acme.resolvers is empty");
         }
@@ -227,6 +243,24 @@ pub fn check_label(what: &str, s: &str) -> Result<()> {
         bail!(
             "{what} {s:?}: only a-z, 0-9 and '-' (not at the start or end), at most 63 characters"
         );
+    }
+    Ok(())
+}
+
+/// a DNS name that may contain underscores (_acme-challenge.…)
+pub fn check_dns_name(s: &str) -> Result<()> {
+    let ok = s.contains('.')
+        && s.len() <= 253
+        && s.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        });
+    if !ok {
+        bail!("{s:?} is not a DNS name");
     }
     Ok(())
 }
@@ -302,11 +336,23 @@ pub mod tests {
                 provider: "cloudflare".into(),
                 staging: false,
                 resolvers: default_resolvers(),
+                delegate: None,
             },
             egress: vec![],
             images: Images::default(),
             contact: None,
         }
+    }
+
+    #[test]
+    fn delegate() {
+        let mut c = sample();
+        c.acme.delegate = Some("_acme-challenge.wiki.acme.other.net.".into());
+        c.validate().unwrap();
+        c.acme.delegate = Some("_acme-challenge.wiki.nb.example.org".into());
+        assert!(c.validate().is_err());
+        c.acme.delegate = Some("no dots".into());
+        assert!(c.validate().is_err());
     }
 
     #[test]

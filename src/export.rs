@@ -65,9 +65,23 @@ pub struct EgressInfo {
 pub struct CertificateInfo {
     pub method: String,
     pub provider: String,
-    /// public DNS records the hub admin has to create: none (DNS-01 needs only the
-    /// TXT record the peer writes itself; the name resolves only inside NetBird)
+    /// public DNS records the hub admin has to create: none, or the CNAME of a delegated
+    /// challenge (the name itself resolves only inside NetBird)
     pub public_records: Vec<String>,
+    /// CNAME target of _acme-challenge.<fqdn>, where the TXT record is written
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<String>,
+}
+
+/// the CNAME the hub admin sets for a delegated challenge
+pub fn delegate_record(cfg: &PeerConfig) -> Option<String> {
+    cfg.acme.delegate.as_ref().map(|d| {
+        format!(
+            "_acme-challenge.{}. 300 IN CNAME {}.",
+            cfg.fqdn(),
+            d.trim_end_matches('.')
+        )
+    })
 }
 
 pub fn build(cfg: &PeerConfig) -> PeerRequest {
@@ -107,9 +121,20 @@ pub fn build(cfg: &PeerConfig) -> PeerRequest {
         certificate: CertificateInfo {
             method: "dns-01".into(),
             provider: cfg.acme.provider.clone(),
-            public_records: vec![],
+            public_records: delegate_record(cfg).into_iter().collect(),
+            delegate: cfg.acme.delegate.clone(),
         },
-        hub_tasks: cfg.profile.hub_tasks(&cfg.fqdn(), &cfg.hub.dns_domain),
+        hub_tasks: {
+            let mut t = cfg.profile.hub_tasks(&cfg.fqdn(), &cfg.hub.dns_domain);
+            if let Some(r) = delegate_record(cfg) {
+                t.push(format!(
+                    "DNS: in the public zone of {} create once: {r}  (the peer's DNS provider writes the \
+                     TXT record at the target; check: netbirdbuddy dns check)",
+                    cfg.hub.dns_domain
+                ));
+            }
+            t
+        },
         contact: cfg.contact.clone(),
     }
 }
@@ -130,6 +155,24 @@ mod tests {
     use super::*;
     use crate::config::tests::sample;
     use crate::profile::{Source, AGENTGATEWAY_CLIENT_GROUP};
+
+    #[test]
+    fn delegated_challenge() {
+        let mut c = crate::config::tests::sample();
+        c.acme.delegate = Some("wiki.acme.other.net".into());
+        let r = build(&c);
+        assert_eq!(
+            r.certificate.public_records,
+            vec!["_acme-challenge.wiki.nb.example.org. 300 IN CNAME wiki.acme.other.net."]
+        );
+        assert!(r
+            .hub_tasks
+            .iter()
+            .any(|t| t.contains("CNAME wiki.acme.other.net.")));
+        assert!(render(&c)
+            .unwrap()
+            .contains("delegate: wiki.acme.other.net"));
+    }
 
     #[test]
     fn web_request() {

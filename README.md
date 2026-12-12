@@ -86,6 +86,16 @@ DNS-01: a TXT record `_acme-challenge.<host>` in the public zone of the NetBird 
 - **`manual`**: lego prints the TXT record, you create it and press Enter. Every renewal (about
   every 60 days) needs a person again.
 
+- **CNAME delegation**: the zone of the NetBird domain usually belongs to the hub. The hub admin
+  sets once `_acme-challenge.<host> CNAME <name in your zone>` (it is in the peer request), and
+  lego writes the TXT record in your zone (`init --acme-delegate …`, `acme.delegate` in
+  `peer.yml`).
+
+`netbirdbuddy dns check` follows the chain hop by hop: zone of every name, the answer of two
+public resolvers and of every authoritative name server, DNSSEC, loops, typos in CNAME targets.
+`--txt <value>` checks a TXT value during a manual challenge. Guide and error table:
+[docs/dns-01.md](docs/dns-01.md).
+
 `acme.staging: true` in `peer.yml` (or `init --staging`) uses Let's Encrypt staging for tests.
 
 ## Container runtime
