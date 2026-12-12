@@ -118,6 +118,13 @@ pub struct Finding {
     pub text: String,
 }
 
+/// the result of `check`
+pub struct Report {
+    pub findings: Vec<Finding>,
+    /// the CNAME target found in DNS when peer.yml (acme.delegate) is missing it or differs
+    pub suggest_delegate: Option<String>,
+}
+
 impl Finding {
     pub fn tag(&self) -> &'static str {
         match self.level {
@@ -289,13 +296,33 @@ fn chain_from(start: &str, a: &DohAnswer) -> Chain {
 }
 
 /// the zone a name lives in (from the SOA in the answer or the authority section)
+/// the zone `name` belongs to. A resolver follows a CNAME on `name` and returns the SOA of the
+/// target's zone, so an SOA counts only if it is `name` or one of its parents and `name` has no
+/// CNAME; otherwise the parent is asked (a CNAME is never at a zone apex).
 fn zone_of(url: &str, name: &str, cd: bool) -> Result<Option<String>> {
-    let a = doh(url, name, "SOA", cd)?;
-    Ok(a.answer
+    let mut q = norm(name);
+    loop {
+        let a = doh(url, &q, "SOA", cd)?;
+        if let Some(z) = soa_owner(&q, &a) {
+            return Ok(Some(z));
+        }
+        match q.split_once('.') {
+            Some((_, parent)) if !parent.is_empty() => q = parent.to_string(),
+            _ => return Ok(None),
+        }
+    }
+}
+
+fn soa_owner(q: &str, a: &DohAnswer) -> Option<String> {
+    if a.answer.iter().any(|r| r.rtype == CNAME && r.name == q) {
+        return None;
+    }
+    a.answer
         .iter()
         .chain(a.authority.iter())
-        .find(|r| r.rtype == 6)
-        .map(|r| r.name.clone()))
+        .filter(|r| r.rtype == 6)
+        .map(|r| r.name.clone())
+        .find(|z| q == z || q.ends_with(&format!(".{z}")))
 }
 
 fn name_servers(url: &str, zone: &str, cd: bool) -> Result<Vec<String>> {
@@ -397,7 +424,16 @@ pub struct CheckInput<'a> {
     pub authoritative: bool,
 }
 
-pub fn check(input: &CheckInput) -> Vec<Finding> {
+pub fn check(input: &CheckInput) -> Report {
+    let mut suggest_delegate = None;
+    let findings = check_inner(input, &mut suggest_delegate);
+    Report {
+        findings,
+        suggest_delegate,
+    }
+}
+
+fn check_inner(input: &CheckInput, suggest_delegate: &mut Option<String>) -> Vec<Finding> {
     let mut out = vec![];
     let mut push = |level: Level, text: String| out.push(Finding { level, text });
     let url = RESOLVERS[0].1;
@@ -639,21 +675,32 @@ pub fn check(input: &CheckInput) -> Vec<Finding> {
                 nb_zone.clone().unwrap_or_else(|| dns_domain.clone())
             ),
         ),
-        Some(want) if !chain.hops.contains(&want) => push(
-            Level::Fail,
-            format!(
-                "acme.delegate is {want}, but the chain ends at {final_name}. Fix the CNAME of {start} \
-                 or acme.delegate in .netbirdbuddy/peer.yml"
-            ),
+        Some(want) if !chain.hops.contains(&want) => {
+            *suggest_delegate = Some(chain.hops[0].clone());
+            push(
+                Level::Fail,
+                format!(
+                    "acme.delegate is {want}, but {start} points to {}. Fix the CNAME of {start} \
+                     or acme.delegate in .netbirdbuddy/peer.yml (dns check --fix)",
+                    chain.hops[0]
+                ),
+            )
+        }
+        Some(want) => push(
+            Level::Ok,
+            format!("delegation as configured: {start} -> {want}"),
         ),
-        Some(want) => push(Level::Ok, format!("delegation as configured: {start} -> {want}")),
-        None if !chain.hops.is_empty() => push(
-            Level::Warn,
-            format!(
-                "{start} is delegated to {final_name}, but peer.yml does not say so: set acme.delegate: \
-                 {final_name} (the peer request then tells the hub admin)"
-            ),
-        ),
+        None if !chain.hops.is_empty() => {
+            *suggest_delegate = Some(chain.hops[0].clone());
+            push(
+                Level::Warn,
+                format!(
+                    "{start} is delegated to {}, but peer.yml does not say so: set acme.delegate \
+                     (dns check --fix), the peer request then tells the hub admin",
+                    chain.hops[0]
+                ),
+            )
+        }
         None => {}
     }
     if let Some(z) = &final_zone {
@@ -774,6 +821,41 @@ mod tests {
         );
         let c = chain_from("_acme-challenge.x.org", &a);
         assert_eq!(c.hops, vec!["a.org", "_acme-challenge.x.org"]);
+    }
+
+    #[test]
+    fn zone_of_cname_name() {
+        let rec = |name: &str, rtype: u16, data: &str| DohRecord {
+            name: name.into(),
+            rtype,
+            data: data.into(),
+        };
+        // _acme-challenge.a.nb.x.de CNAME _acme-challenge.a.x.eu: the SOA is the one of x.eu
+        let a = DohAnswer {
+            status: 0,
+            answer: vec![rec(
+                "_acme-challenge.a.nb.x.de",
+                CNAME,
+                "_acme-challenge.a.x.eu",
+            )],
+            authority: vec![rec("x.eu", 6, "ns1.x.eu")],
+        };
+        assert_eq!(soa_owner("_acme-challenge.a.nb.x.de", &a), None);
+        // the parent (no CNAME): NXDOMAIN/NODATA with the SOA of x.de
+        let p = DohAnswer {
+            status: 3,
+            answer: vec![],
+            authority: vec![rec("x.de", 6, "ns1.x.de")],
+        };
+        assert_eq!(soa_owner("a.nb.x.de", &p).as_deref(), Some("x.de"));
+        assert_eq!(soa_owner("x.de", &p).as_deref(), Some("x.de"));
+        // a foreign SOA never counts
+        let f = DohAnswer {
+            status: 0,
+            answer: vec![],
+            authority: vec![rec("x.eu", 6, "ns1.x.eu")],
+        };
+        assert_eq!(soa_owner("a.nb.x.de", &f), None);
     }
 
     #[test]

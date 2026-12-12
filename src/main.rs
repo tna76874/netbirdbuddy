@@ -112,6 +112,10 @@ enum DnsCmd {
         /// only ask the public resolvers, not the authoritative name servers (port 53)
         #[arg(long)]
         no_authoritative: bool,
+        /// take over the CNAME delegation found in DNS into peer.yml (acme.delegate) and the
+        /// peer request without asking
+        #[arg(long)]
+        fix: bool,
     },
     /// Enter the credentials of the DNS provider (.netbirdbuddy/acme.env)
     Credentials,
@@ -261,20 +265,59 @@ fn run(cli: Cli) -> Result<()> {
                 DnsCmd::Check {
                     txt,
                     no_authoritative,
+                    fix,
                 } => {
-                    let cfg = config::load(&dir)?;
+                    let mut cfg = config::load(&dir)?;
                     let fqdn = cfg.fqdn();
-                    let findings = dns::check(&dns::CheckInput {
-                        fqdn: &fqdn,
-                        dns_domain: &cfg.hub.dns_domain,
-                        provider: &cfg.acme.provider,
-                        delegate: cfg.acme.delegate.as_deref(),
-                        txt: txt.as_deref(),
-                        authoritative: !no_authoritative,
-                    });
+                    let run = |cfg: &PeerConfig| {
+                        dns::check(&dns::CheckInput {
+                            fqdn: &fqdn,
+                            dns_domain: &cfg.hub.dns_domain,
+                            provider: &cfg.acme.provider,
+                            delegate: cfg.acme.delegate.as_deref(),
+                            txt: txt.as_deref(),
+                            authoritative: !no_authoritative,
+                        })
+                    };
+                    let mut report = run(&cfg);
+                    let mut printed = false;
+                    if let Some(target) = report.suggest_delegate.clone() {
+                        for f in &report.findings {
+                            println!("{} {}", f.tag(), f.text);
+                        }
+                        printed = true;
+                        let was = cfg.acme.delegate.clone().unwrap_or_else(|| "–".into());
+                        let take = fix
+                            || (ui::interactive()
+                                && ui::confirm(
+                                    &format!(
+                                        "\ntake over the CNAME found in DNS: acme.delegate {was} -> {target} \
+                                         (peer.yml and {}.peer-request.yml)?",
+                                        cfg.name
+                                    ),
+                                    true,
+                                )?);
+                        if take {
+                            cfg.acme.delegate = Some(target.clone());
+                            config::save(&dir, &cfg)?;
+                            let req = dir.join(format!("{}.peer-request.yml", cfg.name));
+                            fsutil::write_atomic(&req, export::render(&cfg)?.as_bytes(), None)?;
+                            println!(
+                                "set acme.delegate: {target}; {} updated – send it to the hub admin again\n\nchecking again:",
+                                req.display()
+                            );
+                            report = run(&cfg);
+                            printed = false;
+                        } else {
+                            println!("\n(not changed; dns check --fix takes over the CNAME)");
+                        }
+                    }
+                    let findings = report.findings;
                     let mut bad = false;
                     for f in &findings {
-                        println!("{} {}", f.tag(), f.text);
+                        if !printed {
+                            println!("{} {}", f.tag(), f.text);
+                        }
                         bad |= f.level == dns::Level::Fail;
                     }
                     if findings.iter().any(|f| f.level == dns::Level::Warn) && !bad {

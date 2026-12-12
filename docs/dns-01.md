@@ -65,6 +65,10 @@ to the **hub**, not to you. Two ways:
    netbirdbuddy dns check
    ```
 
+   If the CNAME already exists but `acme.delegate` is missing or different in `peer.yml`,
+   `dns check` offers to take the target over (and rewrites the peer request);
+   `dns check --fix` does it without asking.
+
 5. `netbirdbuddy cert`. lego follows the CNAME and writes the TXT record at
    `wiki.acme.my-school.net`.
 
