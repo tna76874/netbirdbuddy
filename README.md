@@ -137,8 +137,22 @@ make dist     # every release target + SHA256SUMS -> dist/
 CONTAINER=podman make build
 ```
 
-Releases: push a tag `vX.Y.Z` matching `Cargo.toml`; `.github/workflows/release.yml` builds and
-publishes the binaries with `SHA256SUMS`.
+## Releases
+
+```sh
+make version                 # version, latest tag, what is not pushed yet
+make release                 # tag the version in Cargo.toml as it is (first release)
+make release BUMP=patch      # or minor / major: bump, test, commit, tag
+make release VERSION=1.4.0   # exact version
+make push                    # push main + the release tag
+make release BUMP=patch PUSH=1   # all in one
+```
+
+`make release` refuses unless you are on `main` with a clean tree and not behind `origin`, the
+version is valid and newer than the latest tag, and `make test` passes (a failure restores
+`Cargo.toml`/`Cargo.lock`). It asks before it commits, tags and pushes (`YES=1` answers yes).
+The pushed tag `vX.Y.Z` makes `.github/workflows/release.yml` build and publish the binaries with
+`SHA256SUMS`; `install.sh` and `netbirdbuddy self-update` pick up the newest release.
 
 ## Status
 

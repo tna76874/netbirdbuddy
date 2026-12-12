@@ -5,6 +5,13 @@
 #   make dist        every release target + SHA256SUMS     -> dist/
 #   make shell       a shell in the build container
 #
+#   make version                     current version, tags, what is not pushed yet
+#   make release                     tag the version in Cargo.toml as it is (first release)
+#   make release BUMP=patch          bump (patch|minor|major), test, commit, tag
+#   make release VERSION=1.4.0       set an exact version, test, commit, tag
+#   make push                        push main + the release tag -> GitHub builds the release
+#   (PUSH=1 on release pushes right after; YES=1 skips the questions)
+#
 # CONTAINER=podman make …   uses podman. Cargo caches live in named volumes (netbirdbuddy-*),
 # `make clean-cache` removes them.
 
@@ -39,7 +46,7 @@ DOCKER_RUN = $(CONTAINER) run --rm \
 CHOWN := $(if $(filter podman,$(CONTAINER)),true,chown -R $(OWNER) /src/target)
 RUN = $(DOCKER_RUN) sh -ec 'trap "$(CHOWN) 2>/dev/null || true" EXIT; '"$$CMD"
 
-.PHONY: all test build dist shell clean clean-cache
+.PHONY: all test build dist shell clean clean-cache version release push
 all: test build
 
 test: export CMD = rustup component add rustfmt clippy >/dev/null; \
@@ -74,3 +81,15 @@ clean:
 
 clean-cache:
 	-$(CONTAINER) volume rm netbirdbuddy-cargo netbirdbuddy-rustup
+
+# version manager (scripts/release.sh): checks branch, clean tree and origin before it changes
+# anything, asks before commit, tag and push
+version:
+	@sh scripts/release.sh status
+
+release:
+	@if [ -n "$(VERSION)" ] && [ -n "$(BUMP)" ]; then echo "VERSION or BUMP, not both"; exit 1; fi
+	@MAKE="$(MAKE)" CONTAINER="$(CONTAINER)" sh scripts/release.sh release "$(VERSION)$(BUMP)"
+
+push:
+	@sh scripts/release.sh push
