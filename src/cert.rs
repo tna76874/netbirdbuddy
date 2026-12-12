@@ -23,7 +23,89 @@ pub fn cert_files(project: &Path, cfg: &PeerConfig) -> (PathBuf, PathBuf) {
     (d.join(format!("{f}.crt")), d.join(format!("{f}.key")))
 }
 
-pub fn lego_args(cfg: &PeerConfig, force: bool) -> Vec<String> {
+/// public resolvers tried when the configured ones do not answer
+const FALLBACK_RESOLVERS: [&str; 6] = [
+    "1.1.1.1:53",
+    "9.9.9.9:53",
+    "8.8.8.8:53",
+    "1.0.0.1:53",
+    "8.8.4.4:53",
+    "149.112.112.112:53",
+];
+
+/// the resolvers lego can use from here: lego asks them on port 53 (UDP, TCP when truncated)
+/// and waits in silence when they do not answer, so they are tried first. Returns the
+/// working resolvers and whether only TCP gets through.
+pub fn probe_resolvers(cfg: &PeerConfig) -> Result<(Vec<String>, bool)> {
+    use crate::dnswire;
+    println!("checking which DNS resolvers lego can reach (port 53) …");
+    let probe = cfg.hub.dns_domain.clone();
+    let mut candidates: Vec<String> = cfg.acme.resolvers.clone();
+    for r in FALLBACK_RESOLVERS {
+        if !candidates.iter().any(|c| c == r) {
+            candidates.push(r.to_string());
+        }
+    }
+    let ip = |r: &str| -> Option<std::net::IpAddr> {
+        r.parse::<std::net::SocketAddr>()
+            .map(|s| s.ip())
+            .or_else(|_| r.parse())
+            .ok()
+    };
+    let mut udp = vec![];
+    let mut failed = vec![];
+    for r in &candidates {
+        let Some(addr) = ip(r) else { continue };
+        match dnswire::query_recursive(addr, &probe, dnswire::SOA, false) {
+            Ok(_) => udp.push(r.clone()),
+            Err(e) => failed.push(format!("{r}: {e:#}")),
+        }
+        if udp.len() == 2 {
+            break;
+        }
+    }
+    if !udp.is_empty() {
+        if !failed.is_empty() {
+            println!(
+                "DNS resolvers: {} do not answer on port 53 from here, lego uses {}",
+                failed
+                    .iter()
+                    .map(|f| f.split(':').next().unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                udp.join(", ")
+            );
+        }
+        return Ok((udp, false));
+    }
+    let mut tcp = vec![];
+    for r in &candidates {
+        let Some(addr) = ip(r) else { continue };
+        if dnswire::query_recursive_tcp(addr, &probe, dnswire::SOA).is_ok() {
+            tcp.push(r.clone());
+        }
+        if tcp.len() == 2 {
+            break;
+        }
+    }
+    if !tcp.is_empty() {
+        println!(
+            "DNS resolvers: UDP port 53 is blocked from here, lego asks {} over TCP",
+            tcp.join(", ")
+        );
+        return Ok((tcp, true));
+    }
+    bail!(
+        "no public DNS resolver answers on port 53 (UDP or TCP) from this machine, so lego could \
+         not follow the CNAME or check the TXT record:\n  {}\n\
+         Something on the way intercepts DNS (router, VPN or NetBird DNS settings, firewall). \
+         Allow outgoing port 53 to one of them, set a reachable one in acme.resolvers of \
+         .netbirdbuddy/peer.yml, or run netbirdbuddy cert from another network.",
+        failed.join("\n  ")
+    )
+}
+
+pub fn lego_args(cfg: &PeerConfig, resolvers: &[String], force: bool) -> Vec<String> {
     let server = if cfg.acme.staging {
         LE_STAGING
     } else {
@@ -46,7 +128,7 @@ pub fn lego_args(cfg: &PeerConfig, force: bool) -> Vec<String> {
         "30".into(),
         "--no-random-sleep".into(),
     ];
-    for r in &cfg.acme.resolvers {
+    for r in resolvers {
         a.push("--dns.resolvers".into());
         a.push(r.clone());
     }
@@ -103,11 +185,16 @@ pub fn obtain(
     if !manual {
         c.arg("--env-file").arg(&env_file);
     }
+    let (resolvers, tcp_only) = probe_resolvers(cfg)?;
+    if tcp_only {
+        c.arg("-e").arg("LEGO_EXPERIMENTAL_DNS_TCP_ONLY=true");
+    }
     if debug {
         // a root flag of lego: as environment variable it works after `run` as well
         c.arg("-e").arg("LEGO_LOG_LEVEL=debug");
     }
-    c.arg(&cfg.images.lego).args(lego_args(cfg, force));
+    c.arg(&cfg.images.lego)
+        .args(lego_args(cfg, &resolvers, force));
     if manual {
         println!(
             "lego shows a TXT record _acme-challenge.{}: create it at your DNS provider,\n\
@@ -148,7 +235,7 @@ mod tests {
     #[test]
     fn args() {
         let mut c = sample();
-        let a = lego_args(&c, false);
+        let a = lego_args(&c, &c.acme.resolvers, false);
         assert!(a
             .windows(2)
             .any(|w| w == ["--domains", "wiki.nb.example.org"]));
@@ -156,7 +243,7 @@ mod tests {
         assert!(a.contains(&LE_PRODUCTION.to_string()));
         assert!(!a.contains(&"--renew-force".to_string()));
         c.acme.staging = true;
-        let a = lego_args(&c, true);
+        let a = lego_args(&c, &c.acme.resolvers, true);
         assert!(a.contains(&LE_STAGING.to_string()) && a.contains(&"--renew-force".to_string()));
     }
 }

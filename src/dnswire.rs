@@ -179,6 +179,16 @@ pub fn query_recursive(server: IpAddr, name: &str, qtype: u16, cd: bool) -> Resu
     query_flags(server, name, qtype, 0x01, if cd { 0x10 } else { 0 })
 }
 
+/// the same over TCP only (some networks drop UDP to public resolvers)
+pub fn query_recursive_tcp(server: IpAddr, name: &str, qtype: u16) -> Result<Reply> {
+    let mut idb = [0u8; 2];
+    getrandom::getrandom(&mut idb).ok();
+    let id = u16::from_be_bytes(idb);
+    let mut q = build_query(id, name, qtype)?;
+    q[2] |= 0x01;
+    query_tcp(SocketAddr::new(server, 53), &q, id).with_context(|| format!("{server} TCP port 53"))
+}
+
 fn query_flags(server: IpAddr, name: &str, qtype: u16, f2: u8, f3: u8) -> Result<Reply> {
     let mut idb = [0u8; 2];
     getrandom::getrandom(&mut idb).ok();

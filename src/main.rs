@@ -323,6 +323,18 @@ fn run(cli: Cli) -> Result<()> {
                         }
                         bad |= f.level == dns::Level::Fail;
                     }
+                    // lego asks resolvers on port 53, unlike this check (DNS over HTTPS)
+                    match cert::probe_resolvers(&cfg) {
+                        Ok((r, tcp)) => println!(
+                            "ok   lego can ask {}{}",
+                            r.join(", "),
+                            if tcp { " (TCP only)" } else { "" }
+                        ),
+                        Err(e) => {
+                            println!("FAIL {e:#}");
+                            bad = true;
+                        }
+                    }
                     if findings.iter().any(|f| f.level == dns::Level::Warn) && !bad {
                         println!("\nwarnings only: the certificate may work; see docs/dns-01.md");
                     }
