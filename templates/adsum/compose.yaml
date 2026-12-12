@@ -1,0 +1,38 @@
+# adsum (https://github.com/tna76874/adsum) with PostgreSQL, created by `netbirdbuddy new adsum`.
+# No published ports: netbirdbuddy makes it a NetBird peer (compose.netbird.yml), reachable at
+# https://{{FQDN}} inside NetBird. Login: OIDC at {{OIDC_ISSUER}} (data/config.json).
+#
+#   start:   docker compose up -d        (COMPOSE_FILE in .env adds the NetBird overlay)
+#   logs:    docker compose logs -f adsum
+services:
+  adsum:
+    image: ghcr.io/tna76874/adsum:latest
+    restart: unless-stopped
+    user: "${ADSUM_UID:-1000}:${ADSUM_GID:-1000}"
+    expose: ["8080"]
+    volumes:
+      - type: bind
+        source: ./data
+        target: /data
+    command: ["-db", "postgres://adsum:${ADSUM_PG_PASSWORD:?run netbirdbuddy new}@postgres:5432/adsum"]
+    environment:
+      ADSUM_OIDC_CLIENT_SECRET: ${ADSUM_OIDC_CLIENT_SECRET:?client secret of the identity provider}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: docker.io/library/postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: adsum
+      POSTGRES_DB: adsum
+      POSTGRES_PASSWORD: ${ADSUM_PG_PASSWORD:?run netbirdbuddy new}
+    volumes:
+      - type: bind
+        source: ./postgres
+        target: /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U adsum -d adsum"]
+      interval: 5s
+      retries: 20

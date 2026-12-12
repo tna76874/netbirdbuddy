@@ -1,0 +1,796 @@
+//! netbirdbuddy – turns a docker compose project into a NetBird peer of a hub.
+//!
+//! The project's compose file is never changed: netbirdbuddy writes an overlay
+//! (compose.netbird.yml) with the NetBird client and a TLS proxy, gets the certificate by
+//! DNS-01 in a separate lego container and exports a peer request for the hub admin.
+
+mod cert;
+mod compose;
+mod config;
+mod dns;
+mod envfile;
+mod export;
+mod fsutil;
+mod overlay;
+mod profile;
+mod project;
+mod runtime;
+mod templates;
+mod ui;
+mod update;
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use config::{ClientMode, Egress, PeerConfig, SCHEMA_VERSION, STATE_DIR};
+use profile::Profile;
+
+#[derive(Parser)]
+#[command(name = "netbirdbuddy", version, about, long_about = None)]
+struct Cli {
+    /// project directory (default: current directory)
+    #[arg(short = 'C', long, global = true, default_value = ".")]
+    dir: PathBuf,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Make the compose project in this directory a NetBird peer (wizard)
+    Init(InitArgs),
+    /// Create a new project from a template, ready as a NetBird peer
+    New {
+        /// template name (see `netbirdbuddy templates`)
+        template: String,
+        #[command(flatten)]
+        init: InitArgs,
+    },
+    /// List the templates
+    Templates,
+    /// Regenerate the overlay and the proxy route from .netbirdbuddy/peer.yml
+    Apply,
+    /// Write the peer request for the hub admin (YAML, no secrets)
+    Export {
+        /// output file (default: <name>.peer-request.yml)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// print to stdout
+        #[arg(long)]
+        stdout: bool,
+    },
+    /// Store the setup key the hub admin sent (asked for when omitted)
+    SetupKey { key: Option<String> },
+    /// Get or renew the certificate (DNS-01, lego container)
+    Cert {
+        /// renew now, even when it is still valid for more than 30 days
+        #[arg(long)]
+        force: bool,
+    },
+    /// DNS-01 helpers
+    Dns {
+        #[command(subcommand)]
+        cmd: DnsCmd,
+    },
+    /// Start the project with the overlay (compose up -d)
+    Up,
+    /// Show the configuration and what is missing
+    Status,
+    /// Remove the overlay from the project (keeps .netbirdbuddy/ unless --purge)
+    Restore {
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Global settings (~/.config/netbirdbuddy/config.yml)
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+    /// Install the newest release
+    SelfUpdate {
+        /// reinstall even when this is the newest version
+        #[arg(long)]
+        force: bool,
+        /// only tell whether there is a newer version
+        #[arg(long)]
+        check: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DnsCmd {
+    /// List the known DNS providers and their variables
+    Providers,
+    /// Check the public DNS for the certificate of this peer
+    Check,
+    /// Enter the credentials of the DNS provider (.netbirdbuddy/acme.env)
+    Credentials,
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Container runtime for lego and compose: auto, docker or podman
+    Runtime { value: Option<String> },
+}
+
+#[derive(Args, Clone, Default)]
+struct InitArgs {
+    /// compose file (default: compose.yaml / docker-compose.yml …)
+    #[arg(long)]
+    compose: Option<String>,
+    /// service that serves the application
+    #[arg(long)]
+    service: Option<String>,
+    /// its port inside the project network
+    #[arg(long)]
+    port: Option<u16>,
+    /// upstream scheme: http or https
+    #[arg(long)]
+    scheme: Option<String>,
+    /// short name (compose services nb-<name>, NetBird group svc-<name>)
+    #[arg(long)]
+    name: Option<String>,
+    /// host name in NetBird (<hostname>.<dns-domain>)
+    #[arg(long)]
+    hostname: Option<String>,
+    /// web, ai-backend, ai-frontend, internal
+    #[arg(long)]
+    profile: Option<Profile>,
+    /// NetBird management URL of the hub
+    #[arg(long, env = "NETBIRDBUDDY_MANAGEMENT_URL")]
+    management_url: Option<String>,
+    /// NetBird DNS domain of the hub (e.g. nb.example.org)
+    #[arg(long, env = "NETBIRDBUDDY_DNS_DOMAIN")]
+    dns_domain: Option<String>,
+    /// Let's Encrypt account e-mail
+    #[arg(long, env = "NETBIRDBUDDY_ACME_EMAIL")]
+    acme_email: Option<String>,
+    /// lego DNS provider (cloudflare, hetzner, …, manual)
+    #[arg(long)]
+    dns_provider: Option<String>,
+    /// Let's Encrypt staging (test certificates)
+    #[arg(long)]
+    staging: bool,
+    /// keep the published ports of the service
+    #[arg(long)]
+    keep_ports: bool,
+    /// contact for the hub admin (e-mail)
+    #[arg(long)]
+    contact: Option<String>,
+    /// no questions: defaults for everything not given
+    #[arg(short, long)]
+    yes: bool,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if !matches!(cli.cmd, Cmd::SelfUpdate { .. }) {
+        update::daily_check();
+    }
+    if let Err(e) = run(cli) {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let dir = cli.dir;
+    match cli.cmd {
+        Cmd::Init(a) => {
+            let cfg = init(&dir, &a, None)?;
+            finish(&dir, &cfg, &a)
+        }
+        Cmd::New { template, init: a } => new_from_template(&dir, &template, &a),
+        Cmd::Templates => {
+            for t in templates::TEMPLATES {
+                println!("{:<12} {}  ({})", t.name, t.description, t.url);
+            }
+            Ok(())
+        }
+        Cmd::Apply => {
+            let cfg = config::load(&dir)?;
+            for n in project::apply(&dir, &cfg)? {
+                println!("note: {n}");
+            }
+            println!("{} written", config::OVERLAY_FILE);
+            Ok(())
+        }
+        Cmd::Export { output, stdout } => {
+            let cfg = config::load(&dir)?;
+            let text = export::render(&cfg)?;
+            if stdout {
+                print!("{text}");
+            } else {
+                let out =
+                    output.unwrap_or_else(|| dir.join(format!("{}.peer-request.yml", cfg.name)));
+                fsutil::write_atomic(&out, text.as_bytes(), None)?;
+                println!("{} – send it to the admin of the hub", out.display());
+            }
+            Ok(())
+        }
+        Cmd::SetupKey { key } => {
+            let cfg = config::load(&dir)?;
+            let key = match key {
+                Some(k) => k,
+                None => ui::secret("setup key from the hub admin")?,
+            };
+            let key = key.trim();
+            if key.len() < 20 || key.contains(char::is_whitespace) {
+                bail!("that does not look like a NetBird setup key");
+            }
+            let path = dir.join(STATE_DIR).join(overlay::NETBIRD_ENV);
+            envfile::set(&path, &[("NB_SETUP_KEY", key)], 0o600)?;
+            println!(
+                "setup key stored in {} (only used for the first registration)",
+                path.display()
+            );
+            println!("next: netbirdbuddy cert, then netbirdbuddy up");
+            let _ = cfg;
+            Ok(())
+        }
+        Cmd::Cert { force } => {
+            let cfg = config::load(&dir)?;
+            cert::obtain(&dir, &cfg, runtime::detect()?, force)
+        }
+        Cmd::Dns { cmd } => {
+            match cmd {
+                DnsCmd::Providers => {
+                    for p in dns::PROVIDERS {
+                        println!("{:<14} {:<70} {}", p.name, p.title, p.env.join(" "));
+                    }
+                    println!(
+                        "{:<14} TXT record by hand (zone without API; renewal needs a person)",
+                        "manual"
+                    );
+                    println!("\nevery other lego provider works too: https://go-acme.github.io/lego/dns/");
+                    Ok(())
+                }
+                DnsCmd::Check => {
+                    let cfg = config::load(&dir)?;
+                    let mut bad = false;
+                    for f in dns::check(&cfg.fqdn(), &cfg.hub.dns_domain, &cfg.acme.provider) {
+                        println!("{} {}", if f.ok { "ok  " } else { "FAIL" }, f.text);
+                        bad |= !f.ok;
+                    }
+                    if bad {
+                        bail!("DNS is not ready for the certificate");
+                    }
+                    Ok(())
+                }
+                DnsCmd::Credentials => {
+                    let cfg = config::load(&dir)?;
+                    credentials(&dir, &cfg, true)
+                }
+            }
+        }
+        Cmd::Up => {
+            let cfg = config::load(&dir)?;
+            project::apply(&dir, &cfg)?;
+            let rt = runtime::detect()?;
+            let st = rt.compose(&dir).args(["up", "-d"]).status()?;
+            if !st.success() {
+                bail!("{} compose up failed", rt.bin());
+            }
+            Ok(())
+        }
+        Cmd::Status => status(&dir),
+        Cmd::Restore { purge } => {
+            for d in project::restore(&dir, purge)? {
+                println!("{d}");
+            }
+            println!("restart without NetBird: docker compose up -d --remove-orphans");
+            Ok(())
+        }
+        Cmd::Config { cmd } => match cmd {
+            ConfigCmd::Runtime { value } => {
+                let mut g = runtime::load_global();
+                match value {
+                    None => println!("{:?}", g.runtime),
+                    Some(v) => {
+                        g.runtime = v.parse().map_err(anyhow::Error::msg)?;
+                        let p = runtime::save_global(&g)?;
+                        println!("runtime {:?} ({})", g.runtime, p.display());
+                    }
+                }
+                Ok(())
+            }
+        },
+        Cmd::SelfUpdate { force, check } => {
+            if check {
+                match update::available()? {
+                    Some(v) => println!("{v} is available (now {})", update::current()),
+                    None => println!("{} is the newest version", update::current()),
+                }
+                Ok(())
+            } else {
+                update::self_update(force)
+            }
+        }
+    }
+}
+
+/// the wizard; `preset` comes from a template
+fn init(dir: &Path, a: &InitArgs, preset: Option<&templates::Template>) -> Result<PeerConfig> {
+    let yes = a.yes || !ui::interactive();
+    if config::config_path(dir).exists() {
+        let again = !yes
+            && ui::confirm(
+                &format!("{STATE_DIR}/peer.yml exists. Configure again?"),
+                false,
+            )?;
+        if !again {
+            bail!("{STATE_DIR}/peer.yml exists: edit it and run `netbirdbuddy apply`");
+        }
+    }
+    let compose_file = match &a.compose {
+        Some(c) => c.clone(),
+        None => compose::find(dir)
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .with_context(|| format!("no compose file in {}", dir.display()))?,
+    };
+    let compose_path = dir.join(&compose_file);
+    let project = compose::Project::load(&compose_path)?;
+    if preset.is_none() {
+        let b = fsutil::backup(&compose_path, &dir.join(STATE_DIR).join("backup"))?;
+        println!("backup of {compose_file}: {}", b.display());
+    }
+
+    let services = project.services();
+    let service = match (&a.service, preset) {
+        (Some(s), _) => s.clone(),
+        (None, Some(t)) => t.service.into(),
+        (None, None) if services.len() == 1 || yes => services[0].name.clone(),
+        (None, None) => {
+            let items: Vec<String> = services
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} ({}; ports {:?})",
+                        s.name,
+                        s.image.as_deref().unwrap_or("build"),
+                        s.ports
+                    )
+                })
+                .collect();
+            services[ui::select("which service serves the application?", &items, 0)?]
+                .name
+                .clone()
+        }
+    };
+    let info = project
+        .service(&service)
+        .with_context(|| format!("no service {service:?} in {compose_file}"))?;
+    let port = match (a.port, preset) {
+        (Some(p), _) => p,
+        (None, Some(t)) => t.port,
+        (None, None) => {
+            let def = info.ports.first().copied();
+            match (def, yes) {
+                (Some(p), true) => p,
+                (None, true) => bail!("no port known for {service}: --port"),
+                (d, false) => ui::input_parse(
+                    "port of the service inside the project",
+                    d.map(|p| p.to_string()),
+                )?,
+            }
+        }
+    };
+    let scheme = a.scheme.clone().unwrap_or_else(|| "http".into());
+    let default_name = preset
+        .map(|t| t.name.to_string())
+        .unwrap_or_else(|| sanitize(&service));
+    let name = ask(
+        a.name.clone(),
+        yes,
+        "short name of the peer",
+        Some(default_name),
+    )?;
+    let hostname = ask(
+        a.hostname.clone(),
+        yes,
+        "host name in NetBird",
+        Some(name.clone()),
+    )?;
+    let profile = match (a.profile, preset) {
+        (Some(p), _) => p,
+        (None, Some(t)) => t.profile,
+        (None, None) if yes => Profile::Web,
+        (None, None) => {
+            let items: Vec<String> = profile::ALL
+                .iter()
+                .map(|p| format!("{p:<12} {}", p.describe()))
+                .collect();
+            profile::ALL[ui::select("what kind of service is it?", &items, 0)?]
+        }
+    };
+    let management_url = ask(
+        a.management_url.clone(),
+        yes,
+        "NetBird management URL of the hub (https://…)",
+        None,
+    )?;
+    let dns_domain = ask(
+        a.dns_domain.clone(),
+        yes,
+        "NetBird DNS domain of the hub (e.g. nb.example.org)",
+        None,
+    )?;
+    let acme_email = ask(
+        a.acme_email.clone(),
+        yes,
+        "e-mail for Let's Encrypt",
+        a.contact.clone(),
+    )?;
+    let provider = match &a.dns_provider {
+        Some(p) => p.clone(),
+        None if yes => bail!("--dns-provider is needed (netbirdbuddy dns providers)"),
+        None => {
+            let mut items: Vec<String> = dns::PROVIDERS
+                .iter()
+                .map(|p| format!("{:<14} {}", p.name, p.title))
+                .collect();
+            items.push(format!(
+                "{:<14} TXT record by hand (zone without API)",
+                "manual"
+            ));
+            items.push(format!("{:<14} another lego provider", "other"));
+            let i = ui::select("DNS provider of the zone (DNS-01)", &items, 0)?;
+            if i < dns::PROVIDERS.len() {
+                dns::PROVIDERS[i].name.to_string()
+            } else if i == dns::PROVIDERS.len() {
+                "manual".into()
+            } else {
+                ui::input(
+                    "lego provider name (https://go-acme.github.io/lego/dns/)",
+                    None,
+                )?
+            }
+        }
+    };
+    let mode = profile.mode();
+    let egress = if profile == Profile::AiFrontend {
+        vec![Egress {
+            fqdn: format!("{}.{}", profile::AGENTGATEWAY_HOSTNAME, dns_domain),
+            port: 443,
+            listen: 8443,
+            group: Some(profile::AGENTGATEWAY_PEER_GROUP.into()),
+        }]
+    } else {
+        vec![]
+    };
+    let cfg = PeerConfig {
+        schema: SCHEMA_VERSION,
+        name,
+        hostname,
+        hub: config::Hub {
+            management_url: management_url.trim_end_matches('/').into(),
+            dns_domain,
+        },
+        profile,
+        mode,
+        compose_files: vec![compose_file],
+        target: config::Target {
+            service,
+            port,
+            scheme,
+            networks: vec![],
+            keep_ports: a.keep_ports,
+        },
+        acme: config::Acme {
+            email: acme_email,
+            provider,
+            staging: a.staging,
+            resolvers: vec!["1.1.1.1:53".into(), "9.9.9.9:53".into()],
+        },
+        egress,
+        images: config::Images::default(),
+        contact: a.contact.clone(),
+    };
+    cfg.validate()?;
+    config::save(dir, &cfg)?;
+    if cfg.mode == ClientMode::Kernel {
+        println!(
+            "note: profile {} needs the kernel NetBird client (NET_ADMIN, /dev/net/tun)",
+            cfg.profile
+        );
+    }
+    Ok(cfg)
+}
+
+fn finish(dir: &Path, cfg: &PeerConfig, a: &InitArgs) -> Result<()> {
+    let notes = project::apply(dir, cfg)?;
+    if cfg.acme.provider != "manual" && ui::interactive() && !a.yes {
+        credentials(dir, cfg, false)?;
+    }
+    let req = dir.join(format!("{}.peer-request.yml", cfg.name));
+    fsutil::write_atomic(&req, export::render(cfg)?.as_bytes(), None)?;
+    println!();
+    println!(
+        "https://{} – {} ({})",
+        cfg.fqdn(),
+        cfg.profile,
+        cfg.profile.describe()
+    );
+    println!(
+        "  {}   overlay (your compose file is unchanged)",
+        config::OVERLAY_FILE
+    );
+    println!("  {}   send this to the admin of the hub", req.display());
+    for n in notes {
+        println!("  note: {n}");
+    }
+    if cfg.profile == Profile::AiFrontend {
+        if let Some(e) = cfg.egress.first() {
+            println!(
+                "  the application reaches the AI gateway at https://{}:{}/v1 (API key from a moderator)",
+                e.fqdn, e.listen
+            );
+        }
+    }
+    println!("\nnext:");
+    println!(
+        "  1. send {} to the hub admin, store the key: netbirdbuddy setup-key",
+        req.display()
+    );
+    println!("  2. netbirdbuddy dns check && netbirdbuddy cert");
+    println!("  3. netbirdbuddy up");
+    Ok(())
+}
+
+fn new_from_template(dir: &Path, name: &str, a: &InitArgs) -> Result<()> {
+    let t = templates::find(name)?;
+    std::fs::create_dir_all(dir)?;
+    if compose::find(dir).is_some() {
+        bail!(
+            "{} has a compose file already: netbirdbuddy init",
+            dir.display()
+        );
+    }
+    let yes = a.yes || !ui::interactive();
+    // the answers of the template first (they do not depend on the hub)
+    let mut vars = BTreeMap::new();
+    for q in t.questions {
+        let env_key = format!("NETBIRDBUDDY_{}", q.key);
+        let v = match std::env::var(&env_key) {
+            Ok(v) if !v.is_empty() => v,
+            _ if yes => match q.default {
+                Some(d) => d.to_string(),
+                None => bail!("{env_key} is needed (no questions with --yes)"),
+            },
+            _ if q.secret => ui::secret(q.prompt)?,
+            _ => ui::input(q.prompt, q.default.map(String::from))?,
+        };
+        vars.insert(q.key.to_string(), v);
+    }
+    templates::derive(&mut vars);
+    // a placeholder compose file so the wizard can read the service; replaced right after
+    let hostname = a.hostname.clone().or_else(|| Some(t.hostname.to_string()));
+    let mut a2 = a.clone();
+    a2.hostname = hostname;
+    a2.compose = Some("compose.yaml".into());
+    let probe = dir.join("compose.yaml");
+    fsutil::write_atomic(
+        &probe,
+        format!(
+            "services:\n  {}:\n    image: placeholder\n    expose: ['{}']\n",
+            t.service, t.port
+        )
+        .as_bytes(),
+        None,
+    )?;
+    let cfg = match init(dir, &a2, Some(t)) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&probe);
+            return Err(e);
+        }
+    };
+    std::fs::remove_file(&probe)?;
+    vars.insert("FQDN".into(), cfg.fqdn());
+    let written = templates::write(t, dir, &vars)?;
+    // .env of the template
+    let mut pairs: Vec<(String, String)> = vec![];
+    for k in t.random_env {
+        pairs.push((k.to_string(), templates::random_hex(24)?));
+    }
+    for (env_key, q) in t.answer_env {
+        if let Some(v) = vars.get(*q) {
+            pairs.push((env_key.to_string(), v.clone()));
+        }
+    }
+    if let (Some((u, g)), Some(first)) = (t.uid_env, t.dirs.first()) {
+        if let Some((uid, gid)) = templates::owner(&dir.join(first)) {
+            pairs.push((u.into(), uid));
+            pairs.push((g.into(), gid));
+        }
+    }
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    envfile::set(&dir.join(".env"), &refs, 0o600)?;
+    println!("template {}: {}", t.name, written.join(", "));
+    for s in t.next_steps {
+        println!("  {}", templates::fill(s, &vars)?);
+    }
+    finish(dir, &cfg, a)
+}
+
+fn credentials(dir: &Path, cfg: &PeerConfig, required: bool) -> Result<()> {
+    if cfg.acme.provider == "manual" {
+        println!(
+            "provider manual: no credentials, the TXT record is set by hand (netbirdbuddy cert)"
+        );
+        return Ok(());
+    }
+    let path = dir.join(STATE_DIR).join(overlay::ACME_ENV);
+    let keys: Vec<String> = match dns::provider(&cfg.acme.provider) {
+        Some(p) => p.env.iter().map(|s| s.to_string()).collect(),
+        None => {
+            let raw = ui::input(
+                &format!(
+                    "variables of the lego provider {} (space separated)",
+                    cfg.acme.provider
+                ),
+                None,
+            )?;
+            raw.split_whitespace().map(String::from).collect()
+        }
+    };
+    if !required
+        && !ui::confirm(
+            &format!("enter the credentials for {} now?", cfg.acme.provider),
+            true,
+        )?
+    {
+        println!("later: netbirdbuddy dns credentials");
+        return Ok(());
+    }
+    println!(
+        "token rights: only the DNS zone of {} (TXT records)",
+        cfg.hub.dns_domain
+    );
+    let mut pairs = vec![];
+    for k in keys {
+        let secret = k.contains("TOKEN")
+            || k.contains("KEY")
+            || k.contains("PASSWORD")
+            || k.contains("SECRET");
+        let v = if secret {
+            ui::secret(&k)?
+        } else {
+            ui::input(&k, envfile::get(&path, &k))?
+        };
+        pairs.push((k, v));
+    }
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    envfile::set(&path, &refs, 0o600)?;
+    println!("stored in {} (0600)", path.display());
+    Ok(())
+}
+
+fn status(dir: &Path) -> Result<()> {
+    let cfg = config::load(dir)?;
+    println!(
+        "peer       https://{}  ({}, {:?})",
+        cfg.fqdn(),
+        cfg.profile,
+        cfg.mode
+    );
+    println!("hub        {}", cfg.hub.management_url);
+    println!(
+        "service    {}:{} ({})",
+        cfg.target.service, cfg.target.port, cfg.target.scheme
+    );
+    println!(
+        "dns-01     {}{}",
+        cfg.acme.provider,
+        if cfg.acme.staging { " (staging)" } else { "" }
+    );
+    let key = envfile::get(
+        &dir.join(STATE_DIR).join(overlay::NETBIRD_ENV),
+        "NB_SETUP_KEY",
+    )
+    .unwrap_or_default();
+    println!(
+        "setup key  {}",
+        if key.is_empty() {
+            "MISSING (netbirdbuddy setup-key)"
+        } else {
+            "set"
+        }
+    );
+    let (crt, _) = cert::cert_files(dir, &cfg);
+    match std::fs::metadata(&crt).and_then(|m| m.modified()) {
+        Ok(t) => {
+            let days = t.elapsed().map(|d| d.as_secs() / 86400).unwrap_or(0);
+            println!("cert       {} ({days} days old; renewed by `netbirdbuddy cert` when < 30 days left)", crt.display());
+        }
+        Err(_) => println!("cert       MISSING (netbirdbuddy cert)"),
+    }
+    println!(
+        "overlay    {}",
+        if dir.join(config::OVERLAY_FILE).is_file() {
+            "present"
+        } else {
+            "MISSING (netbirdbuddy apply)"
+        }
+    );
+    match runtime::detect() {
+        Ok(rt) => println!("runtime    {}", rt.bin()),
+        Err(e) => println!("runtime    {e:#}"),
+    }
+    Ok(())
+}
+
+fn ask(given: Option<String>, yes: bool, prompt: &str, default: Option<String>) -> Result<String> {
+    match (given, yes, default) {
+        (Some(v), _, _) => Ok(v),
+        (None, true, Some(d)) => Ok(d),
+        (None, true, None) => bail!("{prompt}: needed (no questions with --yes)"),
+        (None, false, d) => ui::input(prompt, d),
+    }
+}
+
+fn sanitize(s: &str) -> String {
+    let out: String = s
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() {
+        "app".into()
+    } else {
+        out.chars().take(40).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_names() {
+        assert_eq!(sanitize("My_App"), "my-app");
+        assert_eq!(sanitize("__"), "app");
+    }
+
+    #[test]
+    fn init_non_interactive() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("docker-compose.yml"),
+            "services:\n  web:\n    image: nginx\n    ports: ['80:80']\n",
+        )
+        .unwrap();
+        let a = InitArgs {
+            management_url: Some("https://netbird.example.org/".into()),
+            dns_domain: Some("nb.example.org".into()),
+            acme_email: Some("a@example.org".into()),
+            dns_provider: Some("cloudflare".into()),
+            yes: true,
+            ..Default::default()
+        };
+        let cfg = init(d.path(), &a, None).unwrap();
+        assert_eq!(cfg.fqdn(), "web.nb.example.org");
+        assert_eq!(cfg.target.port, 80);
+        assert_eq!(cfg.hub.management_url, "https://netbird.example.org");
+        project::apply(d.path(), &cfg).unwrap();
+        assert!(
+            d.path()
+                .join(".netbirdbuddy/backup")
+                .read_dir()
+                .unwrap()
+                .count()
+                >= 1
+        );
+        // a second init without --force-like confirmation is refused
+        assert!(init(d.path(), &a, None).is_err());
+    }
+}

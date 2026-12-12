@@ -1,0 +1,68 @@
+name: release
+
+# git tag v0.1.0 && git push origin v0.1.0  ->  GitHub release with binaries + SHA256SUMS
+# (install.sh and `netbirdbuddy self-update` download from the newest release)
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: tag matches Cargo.toml
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, Cargo.toml $v"; exit 1; }
+
+  linux-windows:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test
+      - run: make dist TARGETS="x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf x86_64-pc-windows-gnu"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-windows
+          path: dist/netbirdbuddy-*
+
+  macos:
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - run: |
+          mkdir -p dist
+          for t in x86_64-apple-darwin aarch64-apple-darwin; do
+            cargo build --release --locked --target "$t"
+            cp "target/$t/release/netbirdbuddy" "dist/netbirdbuddy-$t"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/netbirdbuddy-*
+
+  release:
+    needs: [linux-windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        run: cd dist && sha256sum netbirdbuddy-* > SHA256SUMS && cat SHA256SUMS
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --generate-notes

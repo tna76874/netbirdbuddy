@@ -1,0 +1,349 @@
+//! The peer configuration of a project: `.netbirdbuddy/peer.yml`.
+//!
+//! Everything the tool generates (compose overlay, Traefik config, peer request) is
+//! derived from this file, so `netbirdbuddy apply` can always regenerate it.
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::profile::Profile;
+
+pub const STATE_DIR: &str = ".netbirdbuddy";
+pub const CONFIG_FILE: &str = "peer.yml";
+pub const OVERLAY_FILE: &str = "compose.netbird.yml";
+pub const SCHEMA_VERSION: u32 = 1;
+
+pub const DEFAULT_NETBIRD_VERSION: &str = "0.84.0";
+pub const DEFAULT_TRAEFIK_IMAGE: &str = "docker.io/library/traefik:v3.7.19";
+pub const DEFAULT_SOCAT_IMAGE: &str = "docker.io/alpine/socat:1.8.0.3";
+pub const DEFAULT_LEGO_IMAGE: &str = "docker.io/goacme/lego:v5.6.0";
+/// lego's state below the state dir: account, certificates/<fqdn>.crt|.key
+pub const LEGO_DIR: &str = "lego";
+
+/// How the NetBird client runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientMode {
+    /// Userspace WireGuard (image `-rootless`): no capabilities, no /dev/net/tun. Only
+    /// incoming connections (the peer is reached). Runs everywhere, also rootless.
+    Netstack,
+    /// Kernel WireGuard (NET_ADMIN, /dev/net/tun): needed when the project itself has
+    /// to reach other peers (egress), e.g. an AI frontend calling the hub's AI gateway.
+    Kernel,
+}
+
+/// A connection from this project to another peer (only with ClientMode::Kernel).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Egress {
+    /// Target name inside NetBird, e.g. ai.nb.example.org
+    pub fqdn: String,
+    /// Target port (443)
+    #[serde(default = "default_https")]
+    pub port: u16,
+    /// Port inside the project network: the services call https://<fqdn>:<listen>
+    pub listen: u16,
+    /// NetBird peer group of the target (informational for the hub admin)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+fn default_https() -> u16 {
+    443
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acme {
+    /// Contact address for Let's Encrypt
+    pub email: String,
+    /// lego DNS provider, e.g. cloudflare, hetzner, or "manual" (TXT record by hand,
+    /// for zones without API; the renewal then also needs a person)
+    pub provider: String,
+    /// Let's Encrypt staging CA (for tests: no rate limits, untrusted certificate)
+    #[serde(default)]
+    pub staging: bool,
+    /// Resolvers for the propagation check
+    #[serde(default = "default_resolvers")]
+    pub resolvers: Vec<String>,
+}
+
+fn default_resolvers() -> Vec<String> {
+    vec!["1.1.1.1:53".into(), "9.9.9.9:53".into()]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Images {
+    pub netbird_version: String,
+    pub traefik: String,
+    pub socat: String,
+    #[serde(default = "default_lego")]
+    pub lego: String,
+}
+
+fn default_lego() -> String {
+    DEFAULT_LEGO_IMAGE.into()
+}
+
+impl Default for Images {
+    fn default() -> Self {
+        Images {
+            netbird_version: DEFAULT_NETBIRD_VERSION.into(),
+            traefik: DEFAULT_TRAEFIK_IMAGE.into(),
+            socat: DEFAULT_SOCAT_IMAGE.into(),
+            lego: DEFAULT_LEGO_IMAGE.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hub {
+    /// NetBird management URL of the hub, e.g. https://netbird.example.org
+    pub management_url: String,
+    /// DNS domain of the NetBird network, e.g. nb.example.org
+    pub dns_domain: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Target {
+    /// compose service that serves the application
+    pub service: String,
+    /// its port inside the project network
+    pub port: u16,
+    /// http or https (self-signed upstream certificates are accepted)
+    #[serde(default = "default_scheme")]
+    pub scheme: String,
+    /// networks the NetBird container joins to reach the service (empty = "default")
+    #[serde(default)]
+    pub networks: Vec<String>,
+    /// keep the service's published ports (default: removed with `!reset`, the service
+    /// is then only reachable through NetBird)
+    #[serde(default)]
+    pub keep_ports: bool,
+}
+
+fn default_scheme() -> String {
+    "http".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerConfig {
+    pub schema: u32,
+    /// short name: compose service names nb-<name>, <name>-proxy; NetBird group svc-<name>
+    pub name: String,
+    /// host name in NetBird: <hostname>.<dns_domain>
+    pub hostname: String,
+    pub hub: Hub,
+    pub profile: Profile,
+    pub mode: ClientMode,
+    /// compose files of the project (relative to the project directory), in order
+    pub compose_files: Vec<String>,
+    pub target: Target,
+    pub acme: Acme,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress: Vec<Egress>,
+    #[serde(default)]
+    pub images: Images,
+    /// who to ask (goes into the peer request)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact: Option<String>,
+}
+
+impl PeerConfig {
+    pub fn fqdn(&self) -> String {
+        format!("{}.{}", self.hostname, self.hub.dns_domain)
+    }
+
+    pub fn group(&self) -> String {
+        format!("svc-{}", self.name)
+    }
+
+    pub fn nb_service(&self) -> String {
+        format!("nb-{}", self.name)
+    }
+
+    pub fn proxy_service(&self) -> String {
+        format!("{}-proxy", self.name)
+    }
+
+    pub fn egress_service(&self) -> String {
+        format!("{}-egress", self.name)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.schema != SCHEMA_VERSION {
+            bail!(
+                "{}/{} has schema {}, this netbirdbuddy knows {}: run `netbirdbuddy self-update`",
+                STATE_DIR,
+                CONFIG_FILE,
+                self.schema,
+                SCHEMA_VERSION
+            );
+        }
+        check_label("name", &self.name)?;
+        check_label("hostname", &self.hostname)?;
+        check_domain(&self.hub.dns_domain)?;
+        if !self.hub.management_url.starts_with("https://") {
+            bail!("hub.management_url must start with https://");
+        }
+        if self.target.port == 0 {
+            bail!("target.port must not be 0");
+        }
+        if !matches!(self.target.scheme.as_str(), "http" | "https") {
+            bail!("target.scheme must be http or https");
+        }
+        if !self.acme.email.contains('@') {
+            bail!("acme.email is not an e-mail address");
+        }
+        check_label("acme.provider", &self.acme.provider)?;
+        if self.acme.resolvers.is_empty() {
+            bail!("acme.resolvers is empty");
+        }
+        if !self.egress.is_empty() && self.mode != ClientMode::Kernel {
+            bail!("egress needs mode: kernel (netstack can only be reached, not reach out)");
+        }
+        for e in &self.egress {
+            check_domain(&e.fqdn)?;
+            if e.listen == 0 || e.port == 0 {
+                bail!("egress {}: ports must not be 0", e.fqdn);
+            }
+        }
+        if self.compose_files.is_empty() {
+            bail!("compose_files is empty");
+        }
+        Ok(())
+    }
+}
+
+/// a DNS label as NetBird and compose accept it: a-z, 0-9, '-', not at the ends
+pub fn check_label(what: &str, s: &str) -> Result<()> {
+    let ok = !s.is_empty()
+        && s.len() <= 63
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !s.starts_with('-')
+        && !s.ends_with('-');
+    if !ok {
+        bail!(
+            "{what} {s:?}: only a-z, 0-9 and '-' (not at the start or end), at most 63 characters"
+        );
+    }
+    Ok(())
+}
+
+pub fn check_domain(s: &str) -> Result<()> {
+    if !s.contains('.') {
+        bail!("{s:?} is not a domain name");
+    }
+    for part in s.split('.') {
+        check_label("domain part", part).with_context(|| format!("domain {s:?}"))?;
+    }
+    Ok(())
+}
+
+pub fn state_dir(project: &Path) -> PathBuf {
+    project.join(STATE_DIR)
+}
+
+pub fn config_path(project: &Path) -> PathBuf {
+    state_dir(project).join(CONFIG_FILE)
+}
+
+pub fn load(project: &Path) -> Result<PeerConfig> {
+    let p = config_path(project);
+    let raw = fs::read_to_string(&p).with_context(|| {
+        format!(
+            "{} not found: run `netbirdbuddy init` in the project directory first",
+            p.display()
+        )
+    })?;
+    let cfg: PeerConfig =
+        serde_yaml::from_str(&raw).with_context(|| format!("{} is not valid", p.display()))?;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+pub fn save(project: &Path, cfg: &PeerConfig) -> Result<()> {
+    cfg.validate()?;
+    let dir = state_dir(project);
+    fs::create_dir_all(&dir)?;
+    let body = format!(
+        "# netbirdbuddy peer configuration. Edit, then: netbirdbuddy apply\n{}",
+        serde_yaml::to_string(cfg)?
+    );
+    crate::fsutil::write_atomic(&config_path(project), body.as_bytes(), None)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn sample() -> PeerConfig {
+        PeerConfig {
+            schema: SCHEMA_VERSION,
+            name: "wiki".into(),
+            hostname: "wiki".into(),
+            hub: Hub {
+                management_url: "https://netbird.example.org".into(),
+                dns_domain: "nb.example.org".into(),
+            },
+            profile: Profile::Web,
+            mode: ClientMode::Netstack,
+            compose_files: vec!["compose.yaml".into()],
+            target: Target {
+                service: "app".into(),
+                port: 8080,
+                scheme: "http".into(),
+                networks: vec![],
+                keep_ports: false,
+            },
+            acme: Acme {
+                email: "admin@example.org".into(),
+                provider: "cloudflare".into(),
+                staging: false,
+                resolvers: default_resolvers(),
+            },
+            egress: vec![],
+            images: Images::default(),
+            contact: None,
+        }
+    }
+
+    #[test]
+    fn valid_sample() {
+        sample().validate().unwrap();
+        assert_eq!(sample().fqdn(), "wiki.nb.example.org");
+    }
+
+    #[test]
+    fn rejects_bad_names() {
+        let mut c = sample();
+        c.hostname = "Wiki_1".into();
+        assert!(c.validate().is_err());
+        let mut c = sample();
+        c.hub.dns_domain = "localhost".into();
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn egress_needs_kernel() {
+        let mut c = sample();
+        c.egress.push(Egress {
+            fqdn: "ai.nb.example.org".into(),
+            port: 443,
+            listen: 8443,
+            group: None,
+        });
+        assert!(c.validate().is_err());
+        c.mode = ClientMode::Kernel;
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn roundtrip() {
+        let c = sample();
+        let s = serde_yaml::to_string(&c).unwrap();
+        let back: PeerConfig = serde_yaml::from_str(&s).unwrap();
+        assert_eq!(c, back);
+    }
+}

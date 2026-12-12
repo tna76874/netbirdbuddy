@@ -1,0 +1,16 @@
+{
+  "auth": {
+    "enabled": true,
+    "issuer": "{{OIDC_ISSUER}}",
+    "clientId": "{{OIDC_CLIENT_ID}}",
+    "redirectUrl": "https://{{FQDN}}/api/auth/callback",
+    "scopes": ["profile", "email"],
+    "admins": {{ADMINS_JSON}},
+    "autoCreate": false,
+    "autoRedirect": true,
+    "prompt": "login",
+    "defaultRole": "lehrkraft",
+    "sessionHours": 12,
+    "allowInsecureHttp": false
+  }
+}
