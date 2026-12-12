@@ -34,6 +34,8 @@ pub struct Template {
     pub random_env: &'static [&'static str],
     /// .env keys from answers: (env key, question key)
     pub answer_env: &'static [(&'static str, &'static str)],
+    /// .env keys written empty, to be filled later (e.g. an API key that comes afterwards)
+    pub empty_env: &'static [&'static str],
     /// .env keys with the uid / gid of the created directories
     pub uid_env: Option<(&'static str, &'static str)>,
     pub service: &'static str,
@@ -60,6 +62,7 @@ pub const TEMPLATES: &[Template] = &[Template {
     ],
     random_env: &["ADSUM_PG_PASSWORD"],
     answer_env: &[("ADSUM_OIDC_CLIENT_SECRET", "OIDC_CLIENT_SECRET")],
+    empty_env: &[],
     uid_env: Some(("ADSUM_UID", "ADSUM_GID")),
     service: "adsum",
     port: 8080,
@@ -67,6 +70,37 @@ pub const TEMPLATES: &[Template] = &[Template {
     hostname: "adsum",
     next_steps: &[
         "identity provider: client with redirect URI https://{{FQDN}}/api/auth/callback (the users' browsers reach it, adsum reaches the issuer over the internet)",
+    ],
+},
+Template {
+    name: "openwebui",
+    description: "Open WebUI chat for the hub's users, models from the hub's AI gateway, OIDC login",
+    url: "https://github.com/open-webui/open-webui",
+    files: &[
+        File { path: "compose.yaml", content: include_str!("../templates/openwebui/compose.yaml"), mode: 0o644 },
+    ],
+    dirs: &["data"],
+    questions: &[
+        Question { key: "OIDC_ISSUER", prompt: "OIDC issuer of the identity provider (https://…/realms/schule)", default: None, secret: false },
+        Question { key: "OIDC_NAME", prompt: "name of the login button", default: Some("Schul-Login"), secret: false },
+        Question { key: "OIDC_CLIENT_ID", prompt: "OIDC client ID", default: Some("open-webui"), secret: false },
+        Question { key: "OIDC_CLIENT_SECRET", prompt: "OIDC client secret", default: None, secret: true },
+        Question { key: "DEFAULT_ROLE", prompt: "new accounts: user (chat right away) or pending (an admin approves each)", default: Some("user"), secret: false },
+    ],
+    random_env: &["OPENWEBUI_SECRET_KEY"],
+    answer_env: &[("OPENWEBUI_OIDC_CLIENT_SECRET", "OIDC_CLIENT_SECRET")],
+    empty_env: &["OPENWEBUI_OPENAI_API_KEY"],
+    uid_env: None,
+    service: "open-webui",
+    port: 8080,
+    profile: Profile::AiFrontend,
+    hostname: "chat",
+    next_steps: &[
+        "identity provider: client {{OIDC_CLIENT_ID}} with redirect URI https://{{FQDN}}/oauth/oidc/callback",
+        "the first account that logs in becomes the Open WebUI admin: log in yourself first",
+        "AI gateway: {{AI_GATEWAY_URL}} – a moderator of the hub creates an API key (https://ai.{{DNS_DOMAIN}}/ui/ > Keys); \
+         put it into .env as OPENWEBUI_OPENAI_API_KEY=<key>, then docker compose up -d",
+        "the peer runs the kernel NetBird client (NET_ADMIN, /dev/net/tun) so the chat can reach the gateway; Open WebUI needs about 1 GB RAM",
     ],
 }];
 
@@ -102,8 +136,20 @@ pub fn random_hex(bytes: usize) -> Result<String> {
     Ok(hex::encode(buf))
 }
 
-/// derived values: ADMINS -> ADMINS_JSON
-pub fn derive(vars: &mut BTreeMap<String, String>) {
+/// derived and checked values: ADMINS -> ADMINS_JSON, OIDC_ISSUER without a trailing /,
+/// DEFAULT_ROLE user|pending
+pub fn derive(vars: &mut BTreeMap<String, String>) -> Result<()> {
+    if let Some(i) = vars.get_mut("OIDC_ISSUER") {
+        *i = i.trim().trim_end_matches('/').to_string();
+        if !i.starts_with("https://") {
+            bail!("OIDC issuer {i:?}: must start with https://");
+        }
+    }
+    if let Some(r) = vars.get("DEFAULT_ROLE") {
+        if r != "user" && r != "pending" {
+            bail!("new accounts: {r:?}? answer user or pending");
+        }
+    }
     if let Some(a) = vars.get("ADMINS").cloned() {
         let list: Vec<String> = a
             .split([',', ' ', ';'])
@@ -116,6 +162,7 @@ pub fn derive(vars: &mut BTreeMap<String, String>) {
             serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
         );
     }
+    Ok(())
 }
 
 /// write the template's files into `dir` (which must not contain a compose file yet)
@@ -169,7 +216,7 @@ mod tests {
         );
         v.insert("OIDC_CLIENT_ID".into(), "adsum".into());
         v.insert("ADMINS".into(), "a@example.org, b@example.org".into());
-        derive(&mut v);
+        derive(&mut v).unwrap();
         v
     }
 
@@ -192,6 +239,56 @@ mod tests {
         assert!(!svc.published && svc.ports == vec![8080]);
         // a second run must not overwrite anything
         assert!(write(t, d.path(), &vars()).is_err());
+    }
+
+    #[test]
+    fn openwebui_renders() {
+        let t = find("openwebui").unwrap();
+        assert_eq!(t.profile, Profile::AiFrontend);
+        let mut v = BTreeMap::new();
+        v.insert("FQDN".into(), "chat.nb.example.org".into());
+        v.insert("DNS_DOMAIN".into(), "nb.example.org".into());
+        v.insert(
+            "AI_GATEWAY_URL".into(),
+            "https://ai.nb.example.org:8443/v1".into(),
+        );
+        v.insert(
+            "OIDC_ISSUER".into(),
+            "https://idp.example.org/realms/s/".into(),
+        );
+        v.insert("OIDC_NAME".into(), "Schul-Login".into());
+        v.insert("OIDC_CLIENT_ID".into(), "open-webui".into());
+        v.insert("DEFAULT_ROLE".into(), "user".into());
+        derive(&mut v).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        write(t, d.path(), &v).unwrap();
+        let text = std::fs::read_to_string(d.path().join("compose.yaml")).unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        let env = &doc["services"]["open-webui"]["environment"];
+        assert_eq!(
+            env["OPENAI_API_BASE_URL"].as_str(),
+            Some("https://ai.nb.example.org:8443/v1")
+        );
+        // the trailing / of the issuer is gone
+        assert_eq!(
+            env["OPENID_PROVIDER_URL"].as_str(),
+            Some("https://idp.example.org/realms/s/.well-known/openid-configuration")
+        );
+        assert_eq!(
+            env["OPENID_REDIRECT_URI"].as_str(),
+            Some("https://chat.nb.example.org/oauth/oidc/callback")
+        );
+        assert_eq!(env["ENABLE_LOGIN_FORM"].as_str(), Some("false"));
+        let p = crate::compose::Project::load(&d.path().join("compose.yaml")).unwrap();
+        let svc = p.service("open-webui").unwrap();
+        assert!(!svc.published && svc.ports == vec![8080]);
+        // wrong answers are refused
+        let mut bad = v.clone();
+        bad.insert("DEFAULT_ROLE".into(), "admin".into());
+        assert!(derive(&mut bad).is_err());
+        bad.insert("DEFAULT_ROLE".into(), "user".into());
+        bad.insert("OIDC_ISSUER".into(), "http://idp".into());
+        assert!(derive(&mut bad).is_err());
     }
 
     #[test]

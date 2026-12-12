@@ -1,0 +1,51 @@
+# Open WebUI (https://github.com/open-webui/open-webui), created by `netbirdbuddy new openwebui`.
+# A chat UI for the users of the hub; the models come from the hub's AI gateway (agentgateway).
+# No published ports: netbirdbuddy makes it a NetBird peer (compose.netbird.yml, profile
+# ai-frontend), reachable at https://{{FQDN}} inside NetBird. Login: OIDC at {{OIDC_ISSUER}}.
+#
+# AI gateway: {{AI_GATEWAY_URL}}
+#   ai.<NetBird domain> resolves to the NetBird container of this project, which forwards
+#   through NetBird to the hub (port 8443 here, 443 there). A moderator of the hub creates the
+#   API key (https://ai.<NetBird domain>/ui/ > Keys); put it into .env as
+#   OPENWEBUI_OPENAI_API_KEY, then: docker compose up -d
+#
+#   start:   docker compose up -d        (COMPOSE_FILE in .env adds the NetBird overlay)
+#   logs:    docker compose logs -f open-webui
+services:
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    restart: unless-stopped
+    expose: ["8080"]
+    volumes:
+      - type: bind
+        source: ./data
+        target: /app/backend/data
+    environment:
+      WEBUI_URL: https://{{FQDN}}
+      WEBUI_SECRET_KEY: ${OPENWEBUI_SECRET_KEY:?run netbirdbuddy new}
+      # settings come from here on every start (not from the database): the connection to
+      # the gateway and the login stay as written in this file and in .env
+      ENABLE_PERSISTENT_CONFIG: "false"
+      # models only through the hub's AI gateway (OpenAI-compatible)
+      ENABLE_OLLAMA_API: "false"
+      ENABLE_OPENAI_API: "true"
+      OPENAI_API_BASE_URL: {{AI_GATEWAY_URL}}
+      OPENAI_API_KEY: ${OPENWEBUI_OPENAI_API_KEY:-}
+      # no web search, no direct internet access for the models
+      ENABLE_WEB_SEARCH: "false"
+      # login only through the identity provider
+      ENABLE_LOGIN_FORM: "false"
+      ENABLE_SIGNUP: "false"
+      ENABLE_OAUTH_SIGNUP: "true"
+      OAUTH_MERGE_ACCOUNTS_BY_EMAIL: "true"
+      OAUTH_PROVIDER_NAME: "{{OIDC_NAME}}"
+      OPENID_PROVIDER_URL: {{OIDC_ISSUER}}/.well-known/openid-configuration
+      OPENID_REDIRECT_URI: https://{{FQDN}}/oauth/oidc/callback
+      OAUTH_CLIENT_ID: {{OIDC_CLIENT_ID}}
+      OAUTH_CLIENT_SECRET: ${OPENWEBUI_OIDC_CLIENT_SECRET:?client secret of the identity provider}
+      OAUTH_SCOPES: openid email profile
+      # new accounts may chat right away ("pending" = an admin approves each one)
+      DEFAULT_USER_ROLE: "{{DEFAULT_ROLE}}"
+      ANONYMIZED_TELEMETRY: "false"
+      DO_NOT_TRACK: "true"
+      SCARF_NO_ANALYTICS: "true"

@@ -117,6 +117,21 @@ netbirdbuddy new adsum ./adsum
 | Template | What |
 |---|---|
 | `adsum` | [adsum](https://github.com/tna76874/adsum) with PostgreSQL; login by OIDC at an external identity provider (asks issuer, client id, client secret, admins) |
+| `openwebui` | [Open WebUI](https://github.com/open-webui/open-webui) chat for the hub's users (profile `ai-frontend`): models only from the hub's AI gateway, login only by OIDC (asks issuer, button name, client id, client secret, role of new accounts) |
+
+### openwebui and the AI gateway
+
+The peer runs the kernel NetBird client and joins `agentgateway-clients`, the group the hub
+lets through to its AI gateway (`./deploy <hub> peer` sets it). Inside the project,
+`ai.<NetBird domain>` resolves to the NetBird container; a small socat service forwards port
+8443 through NetBird to the gateway's 443, so Open WebUI calls
+`https://ai.<NetBird domain>:8443/v1` with a valid certificate. The gateway only takes API keys:
+a moderator creates one (`https://ai.<NetBird domain>/ui/` > Keys), you put it into `.env` as
+`OPENWEBUI_OPENAI_API_KEY` and run `docker compose up -d`. Settings come from the compose file
+on every start (`ENABLE_PERSISTENT_CONFIG=false`); the first account to log in is the admin.
+Check the path to the gateway:
+`docker compose exec openwebui-egress-1 getent hosts ai.<NetBird domain>` must show a NetBird
+address (100.x), not the container's own.
 
 Template answers can come from `NETBIRDBUDDY_<KEY>` environment variables (e.g.
 `NETBIRDBUDDY_OIDC_ISSUER`), which `--yes` needs.

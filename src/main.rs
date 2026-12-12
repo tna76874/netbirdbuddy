@@ -690,7 +690,7 @@ fn new_from_template(dir: &Path, name: &str, a: &InitArgs) -> Result<()> {
         };
         vars.insert(q.key.to_string(), v);
     }
-    templates::derive(&mut vars);
+    templates::derive(&mut vars)?;
     // a placeholder compose file so the wizard can read the service; replaced right after
     let hostname = a.hostname.clone().or_else(|| Some(t.hostname.to_string()));
     let mut a2 = a.clone();
@@ -715,6 +715,14 @@ fn new_from_template(dir: &Path, name: &str, a: &InitArgs) -> Result<()> {
     };
     std::fs::remove_file(&probe)?;
     vars.insert("FQDN".into(), cfg.fqdn());
+    vars.insert("DNS_DOMAIN".into(), cfg.hub.dns_domain.clone());
+    if let Some(e) = cfg.egress.first() {
+        // the application calls the hub's AI gateway through the NetBird container
+        vars.insert(
+            "AI_GATEWAY_URL".into(),
+            format!("https://{}:{}/v1", e.fqdn, e.listen),
+        );
+    }
     let written = templates::write(t, dir, &vars)?;
     // .env of the template
     let mut pairs: Vec<(String, String)> = vec![];
@@ -725,6 +733,9 @@ fn new_from_template(dir: &Path, name: &str, a: &InitArgs) -> Result<()> {
         if let Some(v) = vars.get(*q) {
             pairs.push((env_key.to_string(), v.clone()));
         }
+    }
+    for k in t.empty_env {
+        pairs.push((k.to_string(), String::new()));
     }
     if let (Some((u, g)), Some(first)) = (t.uid_env, t.dirs.first()) {
         if let Some((uid, gid)) = templates::owner(&dir.join(first)) {
