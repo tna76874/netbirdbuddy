@@ -18,6 +18,7 @@ mod overlay;
 mod profile;
 mod project;
 mod runtime;
+mod security;
 mod templates;
 mod ui;
 mod update;
@@ -101,6 +102,11 @@ enum Cmd {
         #[arg(long)]
         purge: bool,
     },
+    /// Security of the peer's Traefik: IP allow list, rate limit, extra login, headers, TLS
+    Security {
+        #[command(subcommand)]
+        cmd: Option<SecurityCmd>,
+    },
     /// Global settings (~/.config/netbirdbuddy/config.yml)
     Config {
         #[command(subcommand)]
@@ -136,6 +142,36 @@ enum DnsCmd {
     },
     /// Enter the credentials of the DNS provider (.netbirdbuddy/acme.env)
     Credentials,
+}
+
+#[derive(Subcommand)]
+enum SecurityCmd {
+    /// Show the settings
+    Show,
+    /// Change one: ip-allow <cidr,…|off>, rate-limit <per s>[/<burst>]|off, in-flight <n>|off,
+    /// max-body <MB>|off, headers on|off, tls-min 1.2|1.3
+    Set { key: String, value: String },
+    /// Back to the defaults (rate limit 100/s, headers, TLS 1.2; no allow list, no login)
+    Reset,
+    /// Extra login (HTTP basic auth) in front of the service
+    User {
+        #[command(subcommand)]
+        cmd: UserCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum UserCmd {
+    /// Add a user or set a new password (asked, or --password-stdin)
+    Add {
+        name: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    Remove {
+        name: String,
+    },
+    List,
 }
 
 #[derive(Subcommand)]
@@ -391,6 +427,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("restart without NetBird: docker compose up -d --remove-orphans");
             Ok(())
         }
+        Cmd::Security { cmd } => security_cmd(&dir, cmd.unwrap_or(SecurityCmd::Show)),
         Cmd::Config { cmd } => match cmd {
             ConfigCmd::Runtime { value } => {
                 let mut g = runtime::load_global();
@@ -621,6 +658,7 @@ fn init(dir: &Path, a: &InitArgs, preset: Option<&templates::Template>) -> Resul
         contact: a.contact.clone(),
         credentials: config::Credentials::default(),
         backend: None,
+        security: Default::default(),
     };
     let mut cfg = cfg;
     // a template sets its backend itself (new_from_template)
@@ -957,6 +995,76 @@ fn credentials(dir: &Path, cfg: &PeerConfig, required: bool) -> Result<()> {
         .collect();
     envfile::set(&path, &refs, 0o600)?;
     println!("stored in {} (0600)", path.display());
+    Ok(())
+}
+
+fn security_cmd(dir: &Path, cmd: SecurityCmd) -> Result<()> {
+    let mut cfg = config::load(dir)?;
+    let changed = match cmd {
+        SecurityCmd::Show => false,
+        SecurityCmd::Set { key, value } => {
+            cfg.security.set(&key, &value)?;
+            true
+        }
+        SecurityCmd::Reset => {
+            let users = std::mem::take(&mut cfg.security.basic_auth);
+            cfg.security = Default::default();
+            if !users.is_empty() {
+                println!(
+                    "removed the extra login of: {}",
+                    users
+                        .iter()
+                        .map(|u| u.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            true
+        }
+        SecurityCmd::User { cmd } => match cmd {
+            UserCmd::List => {
+                for u in &cfg.security.basic_auth {
+                    println!("{}", u.name);
+                }
+                return Ok(());
+            }
+            UserCmd::Remove { name } => {
+                let before = cfg.security.basic_auth.len();
+                cfg.security.basic_auth.retain(|u| u.name != name);
+                if before == cfg.security.basic_auth.len() {
+                    bail!("no user {name:?}");
+                }
+                true
+            }
+            UserCmd::Add {
+                name,
+                password_stdin,
+            } => {
+                let pw = if password_stdin {
+                    let mut s = String::new();
+                    std::io::stdin().read_line(&mut s)?;
+                    s.trim_end_matches(['\r', '\n']).to_string()
+                } else {
+                    let a = ui::secret(&format!("password for {name}"))?;
+                    let b = ui::secret("again")?;
+                    if a != b {
+                        bail!("the passwords differ");
+                    }
+                    a
+                };
+                cfg.security.add_user(&name, &pw)?;
+                true
+            }
+        },
+    };
+    if changed {
+        config::save(dir, &cfg)?;
+        project::write_route(dir, &cfg)?;
+        println!("saved; the proxy takes it over at once (route file rewritten)\n");
+    }
+    for l in cfg.security.describe() {
+        println!("{l}");
+    }
     Ok(())
 }
 

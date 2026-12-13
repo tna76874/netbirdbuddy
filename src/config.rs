@@ -160,6 +160,9 @@ pub struct PeerConfig {
     /// model server (profile ai-backend): the hub enters these models into its AI gateway
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<Backend>,
+    /// middlewares and TLS settings of the peer's Traefik (`netbirdbuddy security`)
+    #[serde(default)]
+    pub security: crate::security::Security,
 }
 
 /// what an ai-backend peer serves; the hub's AI gateway offers each model by this name
@@ -290,6 +293,7 @@ impl PeerConfig {
                 );
             }
         }
+        self.security.validate()?;
         if self.acme.resolvers.is_empty() {
             bail!("acme.resolvers is empty");
         }
@@ -466,6 +470,7 @@ pub mod tests {
             contact: None,
             credentials: Credentials::default(),
             backend: None,
+            security: Default::default(),
         }
     }
 
