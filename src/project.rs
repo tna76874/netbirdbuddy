@@ -146,16 +146,21 @@ pub fn apply(dir: &Path, cfg: &PeerConfig) -> Result<Vec<String>> {
     if !gi.exists() {
         fsutil::write_atomic(
             &gi,
-            b"# secrets and certificates never go into git\n*.env\nlego/\nbackup/\ncrowdsec/\n",
+            b"# secrets, certificates and data never go into git\n*.env\nlego/\nbackup/\ncrowdsec/\ndata/\n",
             None,
         )?;
-    } else if !fs::read_to_string(&gi)?
-        .lines()
-        .any(|l| l.trim() == "crowdsec/")
-    {
+    } else {
         let mut s = fs::read_to_string(&gi)?;
-        s.push_str("crowdsec/\n");
-        fsutil::write_atomic(&gi, s.as_bytes(), None)?;
+        let mut changed = false;
+        for want in ["crowdsec/", "data/"] {
+            if !s.lines().any(|l| l.trim() == want) {
+                s.push_str(&format!("{want}\n"));
+                changed = true;
+            }
+        }
+        if changed {
+            fsutil::write_atomic(&gi, s.as_bytes(), None)?;
+        }
     }
 
     // COMPOSE_FILE: plain `docker compose up` uses the overlay

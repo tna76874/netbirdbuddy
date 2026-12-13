@@ -126,6 +126,20 @@ pub fn note(dir: &Path, cfg: &PeerConfig) {
     }
 }
 
+/// mark the peer as stopped on purpose (down) or not (up); quietly
+pub fn set_stopped(name: &str, stopped: bool) {
+    let _ = (|| -> Result<()> {
+        let mut r = load()?;
+        if let Ok(e) = r.get_mut(name) {
+            if e.stopped != stopped {
+                e.stopped = stopped;
+                save(&r)?;
+            }
+        }
+        Ok(())
+    })();
+}
+
 /// the entry and its peer.yml
 pub fn open(name: &str) -> Result<(Entry, PeerConfig)> {
     let r = load()?;

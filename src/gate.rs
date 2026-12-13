@@ -263,8 +263,8 @@ pub fn proxy_service(cfg: &PeerConfig) -> String {
     format!("{}-gate", cfg.name)
 }
 
-pub fn volume(cfg: &PeerConfig) -> String {
-    format!("{}-gate", cfg.name)
+pub fn volume(_cfg: &PeerConfig) -> String {
+    crate::datadir::mount("gate")
 }
 
 fn s(v: &str) -> Value {
@@ -704,9 +704,11 @@ impl<'a> Api<'a> {
         )
         .context("gate-proxy.env has no client secret")?;
         let fqdn = self.cfg.fqdn();
+        // launchURL: the service shows up under "My apps" on the login page
         let client = json!({
             "id": CLIENT_ID,
-            "name": format!("{} (netbirdbuddy)", self.cfg.name),
+            "name": self.cfg.name,
+            "launchURL": format!("https://{fqdn}/"),
             "callbackURLs": [format!("https://{fqdn}{PREFIX}/callback")],
             "logoutCallbackURLs": [format!("https://{fqdn}/")],
             "isPublic": false,
@@ -721,8 +723,10 @@ impl<'a> Api<'a> {
                 self.ok("POST", "/api/admin/clients", Some(&client))?;
             }
             200 => {
-                let want = &client["callbackURLs"];
-                if r.body.get("callbackURLs") != Some(want) {
+                let differs = ["name", "launchURL", "callbackURLs"]
+                    .iter()
+                    .any(|k| r.body.get(*k) != client.get(*k));
+                if differs {
                     let mut upd = client.clone();
                     upd.as_object_mut().map(|o| o.remove("id"));
                     self.ok("PUT", &path, Some(&upd))?;

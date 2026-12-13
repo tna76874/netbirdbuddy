@@ -40,6 +40,7 @@ netbirdbuddy import <name>.json   # checks it fits, stores the key and credentia
 netbirdbuddy dns check            # is the zone ready for DNS-01?
 netbirdbuddy cert                 # Let's Encrypt certificate via lego
 netbirdbuddy up                   # docker compose up -d (with the overlay)
+netbirdbuddy down                 # everything down: containers stopped and removed, data stays
 ```
 
 Everything the wizard asks can be given as options (`netbirdbuddy init --help`); with `--yes`
@@ -212,7 +213,7 @@ browser ─NetBird─> Traefik ─forwardAuth─> oauth2-proxy (<name>-gate) ─
 ```
 
 - **Two existing programs** in the peer's network namespace, both listening on 127.0.0.1 only:
-  Pocket ID (OpenID provider that only knows passkeys, SQLite in the volume `<name>-gate`) and
+  Pocket ID (OpenID provider that only knows passkeys, SQLite in `.netbirdbuddy/data/gate`) and
   oauth2-proxy (Traefik asks it for every request). Its own paths are below `/.nbb-gate/`, so
   they never collide with the service.
 - **Name and certificate**: Pocket ID needs its own host name. The peer registers
@@ -347,6 +348,36 @@ netbirdbuddy service status | uninstall [--system]
 
 The peers need no service: compose restarts them (`restart: unless-stopped`).
 
+## All data in the folder, archive a peer
+
+Everything of a peer lives in its project folder. netbirdbuddy's own data is bind-mounted from
+`.netbirdbuddy/data/` (git-ignored): `netbird` (the peer's identity), `gate` (Pocket ID's users
+and passkeys), `logs` (request log), `crowdsec-*`; the templates keep the app's data in folders
+next to `compose.yaml` (`./data`, `./postgres`, ...). No named volumes.
+
+Peers of an older netbirdbuddy had named volumes (`<name>-netbird`, `<name>-gate`, ...). The next
+`apply` or start copies each into its folder once, owners kept (the NetBird identity must not get
+lost: the one-off setup key is used up), and names the old volumes that can then be removed
+(`podman volume rm …`). Folders of containers that do not run as root (Pocket ID: 65532) get
+that owner. Both run in a helper container (`debian:trixie-slim`, no network), no sudo.
+
+```sh
+netbirdbuddy archive                       # ../<name>-<time>.nbb.tar.gz, next to the folder
+netbirdbuddy archive --out /media/usb/adsum.nbb.tar.gz
+netbirdbuddy unarchive adsum-….nbb.tar.gz --to ~/peers   # -> ~/peers/<name>
+```
+
+One file with the whole folder, numeric owners, modes and ACLs (GNU tar; zip keeps neither owners
+nor ACLs). Named volumes an app's own `compose.yaml` still uses go in too. The peer is stopped
+meanwhile and started again (`--live`: not, databases may then be caught mid-write). tar runs in
+the helper container: it reads files of container users without sudo (rootless podman in its user
+namespace, docker as root). Unpack with the same runtime the archive was made with.
+
+`unarchive` never writes over an existing folder or volume and refuses archives with absolute
+paths, `..` or more than one peer. The archive holds the peer's secrets (mode 0600). After moving:
+`netbirdbuddy apply` and `up` on the new machine – the same peer must never run on two machines at
+once.
+
 ## Backups
 
 restic, run in a container (`restic/restic`). The default is a local repository
@@ -396,7 +427,7 @@ device ─NetBird─> Traefik ─> CrowdSec bouncer ─> limits ─> gate ─> t
 ```
 
 - **Request log**: Traefik writes every request as one JSON line to
-  `/var/log/netbirdbuddy/access.log` in the volume `<name>-logs`. It records time, address,
+  `/var/log/netbirdbuddy/access.log`, on the host `.netbirdbuddy/data/logs/`. It records time, address,
   method, path, status, duration, user agent and referer, but no cookies and no
   authorization headers. Lines are written in batches of 64.
 - **Devices**: the request log only has the NetBird address. Next to it, the watch service

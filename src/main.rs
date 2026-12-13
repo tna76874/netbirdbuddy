@@ -4,6 +4,7 @@
 //! (compose.netbird.yml) with the NetBird client and a TLS proxy, gets the certificate by
 //! DNS-01 in a separate lego container and exports a peer request for the hub admin.
 
+mod archive;
 mod backup;
 mod cert;
 mod compose;
@@ -11,6 +12,7 @@ mod config;
 mod control;
 mod crowdsec;
 mod dashboard;
+mod datadir;
 mod dns;
 mod dnswire;
 mod dohfwd;
@@ -88,6 +90,28 @@ enum Cmd {
         #[arg(long, value_name = "FILE", conflicts_with = "key")]
         import: Option<PathBuf>,
     },
+    /// Pack EVERYTHING of the peer into one file (<name>-<time>.nbb.tar.gz, next to the
+    /// folder): the project folder with all data (.netbirdbuddy/data: NetBird identity, login
+    /// users, CrowdSec, logs; the app's data folders), owners, modes and ACLs; named volumes
+    /// the app still uses go in too. The peer is stopped meanwhile and started again. No sudo:
+    /// tar runs in a helper container.
+    Archive {
+        /// the archive file (default: next to the folder)
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// do not stop the peer (databases may be caught mid-write)
+        #[arg(long)]
+        live: bool,
+    },
+    /// Unpack an archive of `netbirdbuddy archive` as <to>/<name> (never over an existing
+    /// folder or volume), with owners, modes and ACLs
+    Unarchive {
+        /// the archive (.nbb.tar.gz)
+        file: PathBuf,
+        /// where the folder goes (default: the current folder)
+        #[arg(long, default_value = ".")]
+        to: PathBuf,
+    },
     /// Register this peer anew with a NEW handover file: for a peer that lacks a DNS name the
     /// hub only takes at registration (id.<hostname> of the gate). The hub admin first deletes
     /// the old peer in the NetBird dashboard, then makes a new file (delete <name>.json, run the
@@ -115,6 +139,9 @@ enum Cmd {
     },
     /// Start the project with the overlay (compose up -d)
     Up,
+    /// Shut the whole peer down: stop and remove its containers (the app's and netbirdbuddy's).
+    /// The data stays (it is in the folder); `up` starts it again. Shown as stopped on purpose.
+    Down,
     /// Show the configuration and what is missing
     Status,
     /// Remove the overlay from the project (keeps .netbirdbuddy/ unless --purge)
@@ -532,6 +559,14 @@ fn run(cli: Cli) -> Result<()> {
                 println!("note: {n}");
             }
             registry::note(&dir, &cfg);
+            // the data folders now, so a plain `docker compose up` finds them (and the
+            // NetBird identity of an older version moved over)
+            if let Ok(rt) = runtime::detect() {
+                match datadir::prepare(rt, &dir, &cfg) {
+                    Ok(p) => p.notes.iter().for_each(|n| println!("note: {n}")),
+                    Err(e) => println!("warning: data folders: {e:#}"),
+                }
+            }
             println!("{} written", config::OVERLAY_FILE);
             Ok(())
         }
@@ -550,6 +585,28 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Import { file } => import_handover(&dir, &file),
         Cmd::Rejoin { file, yes } => rejoin(&dir, &file, yes),
+        Cmd::Archive { out, live } => {
+            let cfg = config::load(&dir)?;
+            let rt = runtime::detect()?;
+            let f = archive::archive(rt, &dir, &cfg, out, live, &mut |l| println!("{l}"))?;
+            println!(
+                "{} – everything of {}; it holds the peer's secrets: keep it safe",
+                f.display(),
+                cfg.name
+            );
+            Ok(())
+        }
+        Cmd::Unarchive { file, to } => {
+            let rt = runtime::detect()?;
+            let target = archive::unarchive(rt, &file, &to, &mut |l| println!("{l}"))?;
+            println!("unpacked: {}", target.display());
+            println!(
+                "next: cd {} && netbirdbuddy apply && netbirdbuddy up\n\
+                 the same peer must never run on two machines at once: stop the old one for good",
+                target.display()
+            );
+            Ok(())
+        }
         Cmd::SetupKey { key, import } => {
             // a file given as key: take it as handover file
             let import = import.or_else(|| {
@@ -673,8 +730,20 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Cmd::Down => {
+            let cfg = config::load(&dir)?;
+            let rt = runtime::detect()?;
+            print!("{}", control::down(rt, &dir)?);
+            registry::set_stopped(&cfg.name, true);
+            println!(
+                "{} is down (data kept in the folder; netbirdbuddy up starts it)",
+                cfg.name
+            );
+            Ok(())
+        }
         Cmd::Up => {
             let cfg = config::load(&dir)?;
+            registry::set_stopped(&cfg.name, false);
             for n in project::apply(&dir, &cfg)? {
                 println!("note: {n}");
             }

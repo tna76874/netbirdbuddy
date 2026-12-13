@@ -138,20 +138,9 @@ pub fn service(cfg: &PeerConfig) -> String {
 pub fn ui_service(cfg: &PeerConfig) -> String {
     format!("{}-crowdsec-ui", cfg.name)
 }
-pub fn logs_volume(cfg: &PeerConfig) -> String {
-    format!("{}-logs", cfg.name)
-}
-pub fn volumes(cfg: &PeerConfig) -> Vec<String> {
-    let mut v = vec![];
-    if cfg.logging.access {
-        v.push(logs_volume(cfg));
-    }
-    if cfg.crowdsec.enabled {
-        v.push(format!("{}-crowdsec-db", cfg.name));
-        v.push(format!("{}-crowdsec-config", cfg.name));
-        v.push(format!("{}-crowdsec-ui", cfg.name));
-    }
-    v
+/// the request log folder (in the project, datadir)
+pub fn logs_volume(_cfg: &PeerConfig) -> String {
+    crate::datadir::mount("logs")
 }
 pub fn middleware_name(cfg: &PeerConfig) -> String {
     format!("{}-crowdsec", cfg.name)
@@ -274,8 +263,11 @@ pub fn services(cfg: &PeerConfig) -> Vec<(String, Value)> {
         (
             "volumes",
             seq([
-                format!("{}-crowdsec-db:/var/lib/crowdsec/data", cfg.name),
-                format!("{}-crowdsec-config:/etc/crowdsec", cfg.name),
+                format!(
+                    "{}:/var/lib/crowdsec/data",
+                    crate::datadir::mount("crowdsec-db")
+                ),
+                format!("{}:/etc/crowdsec", crate::datadir::mount("crowdsec-config")),
                 format!("{}:{LOG_DIR}:ro", logs_volume(cfg)),
                 conf("acquis.yaml", "/etc/crowdsec/acquis.d/netbirdbuddy.yaml"),
                 conf("config.yaml.local", "/etc/crowdsec/config.yaml.local"),
@@ -317,7 +309,10 @@ pub fn services(cfg: &PeerConfig) -> Vec<(String, Value)> {
         ),
         (
             "volumes",
-            seq([format!("{}-crowdsec-ui:/app/data", cfg.name)]),
+            seq([format!(
+                "{}:/app/data",
+                crate::datadir::mount("crowdsec-ui")
+            )]),
         ),
         ("security_opt", seq(["no-new-privileges:true".into()])),
     ]);
@@ -1220,7 +1215,7 @@ mod tests {
         assert!(!traefik_args(&cfg).iter().any(|x| x.contains("plugins")));
         assert_eq!(
             traefik_volumes(&cfg),
-            vec!["wiki-logs:/var/log/netbirdbuddy"]
+            vec!["./.netbirdbuddy/data/logs:/var/log/netbirdbuddy"]
         );
     }
 

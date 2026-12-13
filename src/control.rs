@@ -51,6 +51,16 @@ pub struct PeerStatus {
 /// `compose <args>`: its stdout (podman compose writes notes of its own to stderr, they
 /// must not end up in IDs or JSON); Err with stdout and stderr when it fails
 pub fn compose(rt: Runtime, dir: &Path, args: &[&str]) -> Result<String> {
+    // every start: the data folders first (migration of old volumes, owners)
+    let mut notes = String::new();
+    if args.first() == Some(&"up") {
+        if let Ok(cfg) = crate::config::load(dir) {
+            let p = crate::datadir::prepare(rt, dir, &cfg)?;
+            for n in p.notes {
+                notes.push_str(&format!("note: {n}\n"));
+            }
+        }
+    }
     let mut c = rt.compose(dir);
     c.args(args);
     let o = c
@@ -59,7 +69,7 @@ pub fn compose(rt: Runtime, dir: &Path, args: &[&str]) -> Result<String> {
         .with_context(|| format!("cannot run {:?}", c.get_program()))?;
     let stdout = String::from_utf8_lossy(&o.stdout).to_string();
     if o.status.success() {
-        return Ok(stdout);
+        return Ok(notes + &stdout);
     }
     let mut out = stdout;
     out.push_str(&String::from_utf8_lossy(&o.stderr));
@@ -271,6 +281,12 @@ pub fn after_start(rt: Runtime, dir: &Path) -> String {
 
 pub fn stop(rt: Runtime, dir: &Path) -> Result<String> {
     compose(rt, dir, &["stop"])
+}
+
+/// stop and remove the containers (also the overlay's). Never the data: it is in the folder
+/// (no `-v`, named volumes of the app stay too)
+pub fn down(rt: Runtime, dir: &Path) -> Result<String> {
+    compose(rt, dir, &["down", "--remove-orphans"])
 }
 
 /// the namespace belongs to <name>-ns, so the order does not matter
