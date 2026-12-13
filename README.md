@@ -87,11 +87,13 @@ DNS-01: a TXT record `_acme-challenge.<host>` in the public zone of the NetBird 
 
 - **Provider with an API** (`netbirdbuddy dns providers`): credentials go to
   `.netbirdbuddy/acme.env` (`netbirdbuddy dns credentials`). Give the token the least rights
-  your provider allows (TXT records of that zone). Renewal runs unattended: put
-  `netbirdbuddy -C /path/to/project cert` into a daily cron job or systemd timer; lego renews
-  when less than 30 days are left and the proxy reloads by itself.
-- **`manual`**: lego prints the TXT record, you create it and press Enter. Every renewal (about
-  every 60 days) needs a person again.
+  your provider allows (TXT records of that zone). Renewal runs unattended: the
+  dashboard service (`netbirdbuddy service install`) renews once a day when less than 30 days
+  are left (under Actions: "daily maintenance"). Without it: `netbirdbuddy -C /path/to/project
+  cert` in a daily cron job or systemd timer. The proxy reloads by itself.
+- **`manual`**: lego prints the TXT record, you create it and press Enter (or, in the dashboard,
+  Certificate: the page shows the record and waits for you). Every renewal (about every 60
+  days) needs a person again.
 
 - **CNAME delegation**: the zone of the NetBird domain usually belongs to the hub. The hub admin
   sets once `_acme-challenge.<host> CNAME <name in your zone>` (it is in the peer request), and
@@ -197,6 +199,82 @@ netbirdbuddy apply                             # write the route; Traefik reload
 TLS is strict about names: a request whose name has no certificate is refused, there is no
 fallback certificate.
 
+## Login with a passkey (gate)
+
+A second lock behind NetBird, independent of the hub: before anyone reaches the service, they
+sign in with a passkey at the peer's own [Pocket ID](https://github.com/pocket-id/pocket-id).
+No passwords are stored anywhere. On by default for the profiles `web`, `ai-frontend` and
+`internal` (people use them); off for `ai-backend` and `backup` (programs call them).
+
+```
+browser ─NetBird─> Traefik ─forwardAuth─> oauth2-proxy (<name>-gate) ──> the service
+                     └─ https://id.<fqdn> ─> Pocket ID (<name>-id), passkeys
+```
+
+- **Two existing programs** in the peer's network namespace, both listening on 127.0.0.1 only:
+  Pocket ID (OpenID provider that only knows passkeys, SQLite in the volume `<name>-gate`) and
+  oauth2-proxy (Traefik asks it for every request). Its own paths are below `/.nbb-gate/`, so
+  they never collide with the service.
+- **Name and certificate**: Pocket ID needs its own host name. The peer registers
+  `id.<hostname>` as an extra DNS label in NetBird (the hub's setup keys allow that), and the
+  certificate gets `*.<fqdn>`, which uses the same TXT record `_acme-challenge.<fqdn>` (and the
+  same CNAME delegation): nothing new for the hub. An existing peer runs `netbirdbuddy cert`
+  once after switching the gate on (`manual`: two values for the same TXT record).
+- **`id.<hostname>` does not resolve** (`DNS_PROBE_FINISHED_NXDOMAIN` on the login page):
+  NetBird stores extra DNS labels only when a peer registers, never at a later login, so a peer
+  registered before the gate lacks the name. Best fix on the hub: a DNS zone `<hostname>` with
+  `*.<hostname>` CNAME `<hostname>` (NetBird >= 0.84 custom zones); the aeg hub makes it for
+  every service peer (`netbird_service_peer_wildcard`, one run of its playbook), no change here.
+  Hubs without it: the hub admin deletes the peer and makes a new handover file (aeg hub:
+  `./deploy <hub> peer-rejoin <name>`), then here `netbirdbuddy rejoin <name>.json` (new
+  identity, new NetBird address, same name).
+- **Nobody is admin of Pocket ID**: its settings come from the environment only, the first-admin
+  page and the API key are refused from outside (403). netbirdbuddy manages it with a static
+  API key through the NetBird container (`gate-id.env`, 0600).
+
+```sh
+netbirdbuddy gate                          # state, registration, users
+netbirdbuddy gate registration open        # open | invite | closed
+netbirdbuddy gate invite [--uses 5 --hours 72]   # sign-up link (registration invite)
+netbirdbuddy gate keys device              # device | any | security-key (new registrations)
+netbirdbuddy gate users
+netbirdbuddy gate rm anna                  # passkey lost, left: user and passkeys deleted,
+                                           # every gate session ends at once
+netbirdbuddy gate link anna                # one-time login link to add a new passkey instead
+netbirdbuddy gate off | on
+```
+
+The dashboard has the same under **Access** on each service.
+
+| `gate.keys` | the browser offers | unlocked by |
+|---|---|---|
+| `device` (default) | the passkey of the device or its account: Windows Hello, Touch ID / Face ID, Android, iCloud / Google password manager | fingerprint, face, device unlock |
+| `any` | also a phone by QR code and security keys | depends |
+| `security-key` | security keys only, not synced | the key's **PIN** |
+
+A security key always asks for its PIN here: Pocket ID only creates discoverable credentials,
+and for those Chrome makes the key require user verification (and has the user set a PIN if
+there is none). Pocket ID has no setting against it; a login by name + tap without PIN (like the
+hub's authentik) is not possible with it. Synced passkeys are accepted with `device` and `any`:
+they are bound to `id.<fqdn>` like any passkey (no phishing), and NetBird with the hub's login
+stays in front of them.
+
+Settings in `.netbirdbuddy/peer.yml`:
+
+```yaml
+gate:
+  enabled: true          # unset: by profile
+  registration: open     # open | invite | closed
+  keys: device           # device | any | security-key
+  session_hours: 12      # gate cookie and Pocket ID session
+  bypass: [/api/]        # paths the service protects itself (tokens, health checks)
+  attestation: none      # security-key only: verified, l1, l2, l3 (FIDO metadata)
+```
+
+Removing a user also renews the gate's cookie secret: everyone is signed out of the gate once
+and gets back in without a prompt while their Pocket ID session lasts. Apps with their own
+login (OIDC at the hub) keep it: the gate comes first.
+
 ## Staying connected
 
 The overlay has three services per peer besides the proxy:
@@ -240,6 +318,20 @@ dashboard:
   allowed_networks: [100.64.0.0/10]  # e.g. only from NetBird
   public_host: box.nb.example.org:7979   # the name in the address bar
 ```
+
+Per peer, two guided pages:
+
+- **Certificate**: a wizard in five steps. Status (valid until, missing names such as
+  `*.<fqdn>` for the login layer), DNS provider, access data (stored only in
+  `.netbirdbuddy/acme.env`, 0600, never shown again), DNS check (the same as
+  `netbirdbuddy dns check`, with "take over" for a CNAME found in DNS), then the certificate.
+  With provider `manual` the page shows each TXT record (name and value to copy), checks
+  whether it is visible, and goes on when you confirm; Cancel stops lego and changes nothing.
+- **Settings**: a form for what can safely change (login layer, request log, CrowdSec,
+  updates, protection, auto-reconnect, certificate). "Check changes" shows every changed
+  value, which containers start, stop or restart, and what to do afterwards (e.g. a new
+  certificate); only then "Apply" (save, `apply`, `up -d`). Invalid values never reach
+  `peer.yml`. Name, address, kind, hub and target stay fixed: the hub knows the peer by them.
 
 Other protection: the Host header is checked (DNS rebinding), every change needs the session's
 CSRF token, the page loads no script from elsewhere (CSP).
@@ -288,7 +380,127 @@ peer of the hub, e.g. the template `restic-rest`). `--cacert`: a server with its
 `--default`: a plain `backup run` also writes there (the local repository stays a target).
 Backups include the peer's NetBird state (its key): restic encrypts every repository.
 
-## Updates
+## The request log and CrowdSec
+
+Every peer logs who asks for what. CrowdSec, which bans addresses that attack the service,
+is off by default and can be switched on per peer. Both run inside the peer and send
+nothing outside it.
+
+```
+device ─NetBird─> Traefik ─> CrowdSec bouncer ─> limits ─> gate ─> the service
+                     │            ▲ bans (local copy, refreshed every 15 s)
+                     ▼            │
+        access.log (JSON) ──> <name>-crowdsec (collection crowdsecurity/traefik)
+                                  │
+                     <name>-crowdsec-ui ── http://127.0.0.1:<ui_port> (this machine only)
+```
+
+- **Request log**: Traefik writes every request as one JSON line to
+  `/var/log/netbirdbuddy/access.log` in the volume `<name>-logs`. It records time, address,
+  method, path, status, duration, user agent and referer, but no cookies and no
+  authorization headers. Lines are written in batches of 64.
+- **Devices**: the request log only has the NetBird address. Next to it, the watch service
+  writes `devices.log`: which device had which address, and where it connected from.
+  With a direct connection (P2P) that is its public address:port; otherwise it is the relay
+  it uses. Only changes are written:
+  `2026-12-13T10:00:00Z seen 100.92.0.5 anna-laptop.nb.example.org P2P 203.0.113.7:41641`.
+  The hub never sees the traffic (P2P or relayed, encrypted), so there is nothing to
+  forward. Behind a relay, only the hub knows the device's public address.
+- **Rotation** works like logrotate: rename the file, Traefik reopens its log (USR1), gzip.
+  It runs daily, or earlier above `logging.max_mb`, and deletes files after
+  `logging.keep_days`. The dashboard service checks every hour. Without it, a timer runs
+  `netbirdbuddy access --rotate --all`.
+- **Exploring**: in the dashboard, **Requests** on each service. Filter the current log or
+  an archived day by device or address, answer (2xx … 5xx, 401, 404, blocked), method and
+  path. A click on a request shows all of it, including where the device connected from.
+  The device list shows which device had which address and since when. On the command
+  line, `netbirdbuddy access` gives a summary.
+- **CrowdSec** (off by default): only devices inside NetBird reach a peer. Bots from the
+  internet and the community block list therefore do not matter here, and the passkey
+  login cannot be brute-forced. CrowdSec is worth it for services many devices use: an
+  infected or misused device that scans or probes is banned for that service. To lock a
+  device out of everything, disable it at the hub instead.
+  `<name>-crowdsec` reads the request log with the collections
+  `crowdsecurity/traefik` and `crowdsecurity/http-cve` (scanners, brute force, probes for
+  known vulnerabilities). It bans an address for `crowdsec.ban_hours`. The online API is
+  off: nothing leaves the peer, and the community block list would not know NetBird
+  addresses anyway. Traefik's bouncer plugin
+  ([crowdsec-bouncer-traefik-plugin](https://github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin),
+  pinned in `images.crowdsec_bouncer`) runs first on every router, also the gate's. A banned
+  address gets 403 and nothing else. Traefik loads the plugin from plugins.traefik.io when
+  it starts.
+- **Kernel client**: in netstack mode NetBird hands every connection to Traefik from
+  127.0.0.1. The request log would then show 127.0.0.1 instead of the device,
+  `security.rate_limit` / `in_flight` would count all clients together, and a ban would
+  lock out everyone. While the request log (default) or CrowdSec is on, the peer therefore
+  runs NetBird as kernel client (`NET_ADMIN`, `/dev/net/tun`), so Traefik sees each
+  device's own address. A machine without `/dev/net/tun` sets `logging.access: false` and
+  keeps netstack, without a request log.
+- **Web UI**: [crowdsec-web-ui](https://github.com/TheDuffman85/crowdsec-web-ui) shows
+  alerts, decisions and metrics. It is published only on `127.0.0.1:<ui_port>` of this
+  machine (a port from 39100, chosen once and kept in `peer.yml`). netbirdbuddy creates its
+  admin; the password is in `.netbirdbuddy/crowdsec/ui-admin.pass`.
+
+```sh
+netbirdbuddy crowdsec on              # switch on (default off)
+netbirdbuddy crowdsec                 # on/off, web UI, who is banned (with device)
+netbirdbuddy crowdsec ui              # address, user, password of the web UI
+netbirdbuddy crowdsec unban 100.92.0.9
+netbirdbuddy crowdsec ban 100.92.0.9 --hours 24
+netbirdbuddy crowdsec ban-hours 12
+netbirdbuddy crowdsec off | on
+netbirdbuddy access                   # last 5000 requests: status, devices, errors, 404s
+netbirdbuddy access --rotate [--force] [--all]
+```
+
+In the dashboard, **Security** on each service has the switch, the button that opens
+CrowdSec, the bans with an unban button, the ban duration, the requests per device and the
+log size. **Requests** explores the log.
+
+```yaml
+logging:
+  access: true      # needs the kernel client; needed by CrowdSec
+  keep_days: 14
+  max_mb: 100
+crowdsec:
+  enabled: false    # default; on switches NetBird to the kernel client
+  ban_hours: 4
+  ui_port: 39100    # chosen by netbirdbuddy apply
+```
+
+## Updates of the peer's containers
+
+`netbirdbuddy update` keeps what netbirdbuddy adds up to date: NetBird client, Traefik, the gate
+(Pocket ID, oauth2-proxy), the namespace holder, socat and lego. The project's own services are
+not touched.
+
+```sh
+netbirdbuddy update                        # what is available (patch / minor / major)
+netbirdbuddy update --apply                # install fixes (patch)
+netbirdbuddy update --apply --level minor  # also new features
+netbirdbuddy update --all                  # every peer of this machine
+netbirdbuddy update --auto                 # the automatic run (for a timer)
+```
+
+Each install: functional test (containers, NetBird connected, Pocket ID answers) → backup with
+restic to the default repositories (no backup, no update; `--no-backup` skips it) → new image in
+`peer.yml` → pull (a missing image stops here, nothing is down) → the changed services restart →
+functional test. If it fails, the previous images come back, and the automatic run does not try
+that version again. Versions come straight from the registries (tags), only the same form
+(`v3.7.19` → `v3.7.22`); NetBird only with its `-rootless` image.
+
+```yaml
+updates:
+  mode: auto        # auto (default) | notify | off
+  level: patch      # how far the automatic run goes
+  backup: true
+```
+
+The dashboard service runs the automatic updates once a day (15 minutes after its start, then
+every 24 hours) and shows them under **Updates** on each service. Without the service, a timer
+can run `netbirdbuddy update --auto`.
+
+## Updates of netbirdbuddy
 
 netbirdbuddy checks for a new release once a day and says so.
 `netbirdbuddy self-update` installs it (checked against `SHA256SUMS`, the binary is replaced

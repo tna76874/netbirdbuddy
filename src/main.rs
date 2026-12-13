@@ -9,6 +9,7 @@ mod cert;
 mod compose;
 mod config;
 mod control;
+mod crowdsec;
 mod dashboard;
 mod dns;
 mod dnswire;
@@ -16,7 +17,9 @@ mod dohfwd;
 mod envfile;
 mod export;
 mod fsutil;
+mod gate;
 mod handover;
+mod imgupdate;
 mod overlay;
 mod profile;
 mod project;
@@ -24,6 +27,7 @@ mod registry;
 mod runtime;
 mod security;
 mod service;
+mod settings;
 mod templates;
 mod ui;
 mod update;
@@ -83,6 +87,17 @@ enum Cmd {
         /// the hub's handover file (same as `netbirdbuddy import <file>`)
         #[arg(long, value_name = "FILE", conflicts_with = "key")]
         import: Option<PathBuf>,
+    },
+    /// Register this peer anew with a NEW handover file: for a peer that lacks a DNS name the
+    /// hub only takes at registration (id.<hostname> of the gate). The hub admin first deletes
+    /// the old peer in the NetBird dashboard, then makes a new file (delete <name>.json, run the
+    /// playbook). The peer gets a new NetBird address; its name stays.
+    Rejoin {
+        /// the hub's new handover file <name>.json
+        file: PathBuf,
+        /// no question
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Get or renew the certificate (DNS-01, lego container)
     Cert {
@@ -154,6 +169,53 @@ enum Cmd {
     Security {
         #[command(subcommand)]
         cmd: Option<SecurityCmd>,
+    },
+    /// The gate: login with a security key in front of the service (Pocket ID at
+    /// https://id.<fqdn>); registration open/invite/closed, users, invitations
+    Gate {
+        #[command(subcommand)]
+        cmd: Option<GateCmd>,
+    },
+    /// CrowdSec: bans addresses that attack the service; its web UI on 127.0.0.1 of this machine
+    Crowdsec {
+        #[command(subcommand)]
+        cmd: Option<CrowdsecCmd>,
+    },
+    /// The request log: who asked for what (last requests, devices, errors); rotation
+    Access {
+        /// how many of the last requests
+        #[arg(long, default_value_t = 5000)]
+        lines: u32,
+        /// rotate now if due (daily or above logging.max_mb), compress, delete old files
+        #[arg(long)]
+        rotate: bool,
+        /// with --rotate: rotate even if not due
+        #[arg(long)]
+        force: bool,
+        /// with --rotate: every registered peer
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Updates of the containers netbirdbuddy adds (NetBird, Traefik, gate): check, install
+    /// with functional test, backup and way back
+    Update {
+        /// install (default: only show what is available)
+        #[arg(long)]
+        apply: bool,
+        /// how far: patch (default), minor, major
+        #[arg(long, default_value = "patch")]
+        level: String,
+        /// the automatic run: every peer with updates.mode auto, up to its updates.level
+        #[arg(long)]
+        auto: bool,
+        /// all registered peers (else the project in -C / the current directory)
+        #[arg(long)]
+        all: bool,
+        /// no backup before (no rollback of the data possible)
+        #[arg(long)]
+        no_backup: bool,
     },
     /// Global settings (~/.config/netbirdbuddy/config.yml)
     Config {
@@ -303,6 +365,78 @@ enum UserCmd {
 }
 
 #[derive(Subcommand)]
+enum CrowdsecCmd {
+    /// State, bans, web UI (default)
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch CrowdSec on (the NetBird client becomes the kernel client)
+    On,
+    /// Switch CrowdSec off
+    Off,
+    /// Lift the ban of an address (someone locked out by mistake)
+    Unban { ip: String },
+    /// Ban an address by hand
+    Ban {
+        ip: String,
+        #[arg(long, default_value_t = 24)]
+        hours: u32,
+    },
+    /// How long an automatic ban lasts
+    BanHours { hours: u32 },
+    /// Address, user and password of the web UI
+    Ui,
+}
+
+#[derive(Subcommand)]
+enum GateCmd {
+    /// State, registration and users (default)
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch the gate on (then: netbirdbuddy cert, once, for id.<fqdn>)
+    On,
+    /// Switch the gate off: the service is reachable without a key
+    Off,
+    /// Who may register a key: open (everyone who reaches the peer), invite (only with a
+    /// link), closed
+    Registration {
+        #[arg(value_parser = ["open", "invite", "closed"])]
+        mode: String,
+    },
+    /// Which passkeys new registrations may use: device (Windows Hello, Touch ID, Android,
+    /// password manager), any (also phone by QR code, security keys), security-key (with PIN)
+    Keys {
+        #[arg(value_parser = ["device", "any", "security-key"])]
+        kind: String,
+    },
+    /// The registered users
+    Users,
+    /// Remove a user (lost key, left): the keys are forgotten, sessions end at once
+    Rm { username: String },
+    /// A sign-up link (registration invite or open)
+    Invite {
+        /// how many people may use it
+        #[arg(long, default_value_t = 1)]
+        uses: u32,
+        /// valid for hours
+        #[arg(long, default_value_t = 72)]
+        hours: u32,
+    },
+    /// Set up the login layer again: the OIDC client in Pocket ID ("The requested OAuth 2.0
+    /// Client does not exist" after the login)
+    Repair,
+    /// A one-time login link for a user, to add a new key (instead of removing the user)
+    Link {
+        username: String,
+        #[arg(long, default_value_t = 24)]
+        hours: u32,
+    },
+}
+
+#[derive(Subcommand)]
 enum ConfigCmd {
     /// Container runtime for lego and compose: auto, docker or podman
     Runtime { value: Option<String> },
@@ -415,6 +549,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Import { file } => import_handover(&dir, &file),
+        Cmd::Rejoin { file, yes } => rejoin(&dir, &file, yes),
         Cmd::SetupKey { key, import } => {
             // a file given as key: take it as handover file
             let import = import.or_else(|| {
@@ -540,11 +675,39 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Up => {
             let cfg = config::load(&dir)?;
-            project::apply(&dir, &cfg)?;
+            for n in project::apply(&dir, &cfg)? {
+                println!("note: {n}");
+            }
             registry::note(&dir, &cfg);
-            print!("{}", control::up(runtime::detect()?, &dir)?);
+            let rt = runtime::detect()?;
+            print!("{}", control::up(rt, &dir)?);
+            let cfg = config::load(&dir)?;
+            if cfg.crowdsec.enabled {
+                println!(
+                    "crowdsec: web UI {} (netbirdbuddy crowdsec ui)",
+                    crowdsec::ui_url(&cfg)
+                );
+            }
             Ok(())
         }
+        Cmd::Update {
+            apply,
+            level,
+            auto,
+            all,
+            no_backup,
+        } => update_cmd(&dir, apply, &level, auto, all, no_backup),
+        Cmd::Crowdsec { cmd } => {
+            crowdsec_cmd(&dir, cmd.unwrap_or(CrowdsecCmd::Status { json: false }))
+        }
+        Cmd::Access {
+            lines,
+            rotate,
+            force,
+            all,
+            json,
+        } => access_cmd(&dir, lines, rotate, force, all, json),
+        Cmd::Gate { cmd } => gate_cmd(&dir, cmd.unwrap_or(GateCmd::Status { json: false })),
         Cmd::Status => status(&dir),
         Cmd::Restore { purge } => {
             for d in project::restore(&dir, purge)? {
@@ -823,6 +986,10 @@ fn init(dir: &Path, a: &InitArgs, preset: Option<&templates::Template>) -> Resul
         backend: None,
         security: Default::default(),
         watch: Default::default(),
+        gate: Default::default(),
+        updates: Default::default(),
+        logging: Default::default(),
+        crowdsec: Default::default(),
         backup_clients: vec![],
     };
     let mut cfg = cfg;
@@ -865,7 +1032,7 @@ fn init(dir: &Path, a: &InitArgs, preset: Option<&templates::Template>) -> Resul
     }
     cfg.validate()?;
     config::save(dir, &cfg)?;
-    if cfg.mode == ClientMode::Kernel {
+    if cfg.client_mode() == ClientMode::Kernel {
         println!(
             "note: profile {} needs the kernel NetBird client (NET_ADMIN, /dev/net/tun)",
             cfg.profile
@@ -885,6 +1052,73 @@ fn store_setup_key(dir: &Path, key: &str) -> Result<()> {
         "setup key stored in {} (only used for the first registration)",
         path.display()
     );
+    Ok(())
+}
+
+/// a new registration with a new setup key: the old identity (WireGuard key) leaves the
+/// state volume, NetBird registers again and the hub takes the extra DNS labels
+fn rejoin(dir: &Path, file: &Path, yes: bool) -> Result<()> {
+    let cfg = config::load(dir)?;
+    let h = handover::read(file, &cfg)?;
+    let nb_env = dir.join(STATE_DIR).join(overlay::NETBIRD_ENV);
+    if envfile::get(&nb_env, "NB_SETUP_KEY").as_deref() == Some(h.setup_key.trim()) {
+        bail!(
+            "{} holds the setup key this peer already used. The hub admin deletes the peer {} in \
+             the NetBird dashboard, deletes {}.json on the hub and runs the playbook again: the \
+             new file has a new key.",
+            file.display(),
+            cfg.name,
+            cfg.name
+        );
+    }
+    println!(
+        "rejoin {}: NetBird forgets this peer's identity and registers anew with the new key.\n\
+         - the hub admin must have DELETED the old peer {} in the NetBird dashboard first,\n\
+         \x20 otherwise the new one gets another name ({}-xxxx)\n\
+         - the peer gets a new NetBird address; its name {} stays\n\
+         - the service is unreachable for a minute",
+        cfg.name,
+        cfg.name,
+        cfg.hostname,
+        cfg.fqdn()
+    );
+    if !yes && !ui::confirm("go on?", false)? {
+        println!("nothing changed");
+        return Ok(());
+    }
+    import_handover(dir, file)?;
+    let rt = runtime::detect()?;
+    project::apply(dir, &cfg)?;
+    let nb = cfg.nb_service();
+    control::compose(rt, dir, &["stop", &nb])?;
+    // the namespace must run: NetBird's container joins it
+    control::compose(rt, dir, &["up", "-d", &cfg.ns_service()])?;
+    let files = [
+        overlay::NB_CONFIG.to_string(),
+        format!("{}/state.json", overlay::NB_STATE),
+    ];
+    let mut args = vec![
+        "run",
+        "--rm",
+        "--no-deps",
+        "--user",
+        "0:0",
+        "--entrypoint",
+        "rm",
+        &nb,
+        "-f",
+    ];
+    args.extend(files.iter().map(String::as_str));
+    control::compose(rt, dir, &args)?;
+    println!("old identity removed; starting NetBird (registers with the new key)");
+    println!("{}", control::up(rt, dir)?);
+    if cfg.gate.on(cfg.profile) {
+        println!(
+            "check in a minute: https://{} must resolve inside NetBird (netbirdbuddy ctl status {})",
+            gate::id_fqdn(&cfg),
+            cfg.name
+        );
+    }
     Ok(())
 }
 
@@ -1434,6 +1668,362 @@ fn backup_cmd(dir: &Path, cmd: BackupCmd) -> Result<()> {
     }
 }
 
+fn crowdsec_cmd(dir: &Path, cmd: CrowdsecCmd) -> Result<()> {
+    let rt = runtime::detect()?;
+    let cfg = config::load(dir)?;
+    let need_on = || {
+        if cfg.crowdsec.enabled {
+            Ok(())
+        } else {
+            bail!("CrowdSec is off: netbirdbuddy crowdsec on")
+        }
+    };
+    match cmd {
+        CrowdsecCmd::Status { json } => {
+            let st = crowdsec::status(rt, dir, &cfg, 5000);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+                return Ok(());
+            }
+            println!("crowdsec   {}", if st.enabled { "on" } else { "off" });
+            if st.enabled {
+                println!("web UI     {} (user {})", st.ui_url, st.ui_user);
+                println!("ban        {} h", st.ban_hours);
+                match &st.bans {
+                    Some(b) if b.is_empty() => println!("bans       none"),
+                    Some(b) => {
+                        println!("bans");
+                        for x in b {
+                            println!(
+                                "  {:<16} {:<36} {:<10} {}",
+                                x.ip,
+                                if x.device.is_empty() { "-" } else { &x.device },
+                                x.until,
+                                x.reason
+                            );
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if !st.error.is_empty() {
+                println!("error      {}", st.error);
+            }
+            Ok(())
+        }
+        CrowdsecCmd::On | CrowdsecCmd::Off => {
+            for n in crowdsec::set_enabled(rt, dir, matches!(cmd, CrowdsecCmd::On))? {
+                println!("{n}");
+            }
+            Ok(())
+        }
+        CrowdsecCmd::Unban { ip } => {
+            need_on()?;
+            print!("{}", crowdsec::unban(rt, dir, &cfg, &ip)?);
+            Ok(())
+        }
+        CrowdsecCmd::Ban { ip, hours } => {
+            need_on()?;
+            print!("{}", crowdsec::ban(rt, dir, &cfg, &ip, hours)?);
+            Ok(())
+        }
+        CrowdsecCmd::BanHours { hours } => {
+            crowdsec::set_ban_hours(rt, dir, hours)?;
+            println!("automatic bans now last {hours} h");
+            Ok(())
+        }
+        CrowdsecCmd::Ui => {
+            need_on()?;
+            println!("address    {}", crowdsec::ui_url(&cfg));
+            println!("user       {}", crowdsec::UI_USER);
+            println!("password   {}", crowdsec::ui_password(dir)?);
+            println!(
+                "(only from this machine; the password is in .netbirdbuddy/crowdsec/{})",
+                crowdsec::UI_PASS
+            );
+            Ok(())
+        }
+    }
+}
+
+fn access_cmd(
+    dir: &Path,
+    lines: u32,
+    rotate: bool,
+    force: bool,
+    all: bool,
+    json: bool,
+) -> Result<()> {
+    let rt = runtime::detect()?;
+    if rotate {
+        let dirs: Vec<PathBuf> = if all {
+            registry::load()?
+                .peers
+                .iter()
+                .map(|e| e.dir.clone())
+                .collect()
+        } else {
+            vec![dir.to_path_buf()]
+        };
+        let mut failed = 0;
+        for d in dirs {
+            let cfg = match config::load(&d) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("{}: {e:#}", d.display());
+                    failed += 1;
+                    continue;
+                }
+            };
+            match crowdsec::rotate(rt, &d, &cfg, force) {
+                Ok(o) if o.is_empty() => println!("{}: nothing due", cfg.name),
+                Ok(o) => println!("{}:\n{o}", cfg.name),
+                Err(e) => {
+                    println!("{}: {e:#}", cfg.name);
+                    failed += 1;
+                }
+            }
+        }
+        if failed > 0 {
+            bail!("{failed} peer(s) failed");
+        }
+        return Ok(());
+    }
+    let cfg = config::load(dir)?;
+    let s = crowdsec::summary(rt, dir, &cfg, lines.clamp(1, 200_000))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&s)?);
+        return Ok(());
+    }
+    println!("requests   {} ({} .. {})", s.requests, s.from, s.to);
+    let st: Vec<String> = s.status.iter().map(|(k, v)| format!("{k} {v}")).collect();
+    println!("status     {}", st.join(", "));
+    println!("blocked    {} (CrowdSec)", s.blocked);
+    println!(
+        "log        {:.1} MB, {} archived files",
+        s.log_bytes as f64 / 1_048_576.0,
+        s.archives
+    );
+    println!("clients");
+    for c in &s.clients {
+        println!(
+            "  {:<16} {:<36} {:<28} {:>7} req {:>6} err",
+            c.ip,
+            if c.device.is_empty() { "-" } else { &c.device },
+            if c.endpoint.is_empty() {
+                "-"
+            } else {
+                &c.endpoint
+            },
+            c.requests,
+            c.errors
+        );
+    }
+    if !s.not_found.is_empty() {
+        println!("most frequent 404");
+        for (p, n) in &s.not_found {
+            println!("  {n:>6}  {p}");
+        }
+    }
+    Ok(())
+}
+
+fn update_cmd(
+    dir: &Path,
+    apply: bool,
+    level: &str,
+    auto: bool,
+    all: bool,
+    no_backup: bool,
+) -> Result<()> {
+    let level: imgupdate::Level = level.parse().map_err(anyhow::Error::msg)?;
+    let dirs: Vec<PathBuf> = if all || auto {
+        registry::load()?
+            .peers
+            .iter()
+            .map(|e| e.dir.clone())
+            .collect()
+    } else {
+        vec![dir.to_path_buf()]
+    };
+    let mut out = |l: &str| println!("  {l}");
+    let mut failed = 0;
+    for d in dirs {
+        let cfg = match config::load(&d) {
+            Ok(c) => c,
+            Err(e) => {
+                println!("{}: {e:#}", d.display());
+                failed += 1;
+                continue;
+            }
+        };
+        println!("{} ({})", cfg.name, d.display());
+        if auto {
+            if let Err(e) = imgupdate::auto(runtime::detect()?, &d, &mut out) {
+                println!("  error: {e:#}");
+                failed += 1;
+            }
+            continue;
+        }
+        let offers = imgupdate::check(&d, &cfg, &mut out)?;
+        for o in &offers {
+            let more: Vec<String> = [
+                ("patch", &o.patch),
+                ("minor", &o.minor),
+                ("major", &o.major),
+            ]
+            .iter()
+            .filter_map(|(l, v)| v.as_ref().map(|v| format!("{l} {v}")))
+            .collect();
+            println!(
+                "  {:<16} {:<12} {}{}",
+                o.key,
+                o.current,
+                if more.is_empty() {
+                    "up to date".to_string()
+                } else {
+                    more.join(", ")
+                },
+                o.failed
+                    .as_ref()
+                    .map(|f| format!("  (failed before: {f})"))
+                    .unwrap_or_default()
+            );
+        }
+        if apply {
+            let changes = imgupdate::plan(&offers, level, false);
+            if let Err(e) = imgupdate::apply(
+                runtime::detect()?,
+                &d,
+                &changes,
+                &imgupdate::Options {
+                    backup: !no_backup,
+                    auto: false,
+                },
+                &mut out,
+            ) {
+                println!("  error: {e:#}");
+                failed += 1;
+            }
+        } else {
+            let n = imgupdate::plan(&offers, level, false).len();
+            if n > 0 {
+                println!("  install: netbirdbuddy update --apply --level {level}");
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} peer(s) failed");
+    }
+    Ok(())
+}
+
+fn gate_cmd(dir: &Path, cmd: GateCmd) -> Result<()> {
+    let cfg = config::load(dir)?;
+    match cmd {
+        GateCmd::Status { json } => {
+            let st = gate::status(runtime::detect().ok(), dir, &cfg);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+                return Ok(());
+            }
+            if !st.enabled {
+                println!(
+                    "gate: off{}",
+                    if st.possible {
+                        "  (netbirdbuddy gate on)"
+                    } else {
+                        "  (not for this profile)"
+                    }
+                );
+                return Ok(());
+            }
+            println!("gate:          on, {}", st.url);
+            println!("registration:  {}", st.registration);
+            println!("passkeys:      {}", st.keys);
+            println!("session:       {} h", st.session_hours);
+            if !st.bypass.is_empty() {
+                println!("without gate:  {}", st.bypass.join(", "));
+            }
+            if st.cert_missing_name {
+                println!("certificate:   lacks *.{}: netbirdbuddy cert", cfg.fqdn());
+            }
+            match st.users {
+                Some(u) if u.is_empty() => println!("users:         none yet"),
+                Some(u) => {
+                    println!("users:");
+                    for x in u {
+                        println!("  {:<24} {}", x.username, x.name);
+                    }
+                }
+                None => println!("users:         unknown ({})", st.error),
+            }
+            Ok(())
+        }
+        GateCmd::On | GateCmd::Off => {
+            let on = matches!(cmd, GateCmd::On);
+            for n in gate::set_enabled(runtime::detect()?, dir, on)? {
+                println!("{n}");
+            }
+            Ok(())
+        }
+        GateCmd::Registration { mode } => {
+            let r: gate::Registration = mode.parse().map_err(anyhow::Error::msg)?;
+            gate::set_registration(runtime::detect()?, dir, r)?;
+            println!("registration: {r}");
+            Ok(())
+        }
+        GateCmd::Keys { kind } => {
+            let k: gate::Keys = kind.parse().map_err(anyhow::Error::msg)?;
+            gate::set_keys(runtime::detect()?, dir, k)?;
+            println!("new registrations: {k} passkeys (existing ones keep working)");
+            Ok(())
+        }
+        GateCmd::Repair => {
+            let cfg = config::load(dir)?;
+            if !cfg.gate.on(cfg.profile) {
+                bail!("the login layer is off");
+            }
+            gate::after_up(runtime::detect()?, dir, &cfg)?;
+            println!("login layer set up: https://{}", gate::id_fqdn(&cfg));
+            Ok(())
+        }
+        GateCmd::Users => {
+            let api = gate::Api::new(runtime::detect()?, dir, &cfg)?;
+            for u in api.users()? {
+                println!("{:<24} {}", u.username, u.name);
+            }
+            Ok(())
+        }
+        GateCmd::Rm { username } => {
+            gate::remove_user(runtime::detect()?, dir, &cfg, &username)?;
+            println!("removed {username}; all gate sessions ended (the others pass again without a key prompt)");
+            Ok(())
+        }
+        GateCmd::Invite { uses, hours } => {
+            if cfg.gate.registration == gate::Registration::Closed {
+                bail!("registration is closed: netbirdbuddy gate registration invite");
+            }
+            if !(1..=100).contains(&uses) || !(1..=720).contains(&hours) {
+                bail!("--uses 1 to 100, --hours 1 to 720");
+            }
+            let api = gate::Api::new(runtime::detect()?, dir, &cfg)?;
+            println!("{}", api.invite(uses, hours)?);
+            Ok(())
+        }
+        GateCmd::Link { username, hours } => {
+            if !(1..=168).contains(&hours) {
+                bail!("--hours 1 to 168");
+            }
+            let api = gate::Api::new(runtime::detect()?, dir, &cfg)?;
+            let u = api.find(&username)?;
+            println!("{}", api.login_link(&u, hours)?);
+            println!("(once: sign in, then add the new passkey under \"Passkeys\")");
+            Ok(())
+        }
+    }
+}
+
 fn security_cmd(dir: &Path, cmd: SecurityCmd) -> Result<()> {
     let mut cfg = config::load(dir)?;
     let changed = match cmd {
@@ -1510,7 +2100,7 @@ fn status(dir: &Path) -> Result<()> {
         "peer       https://{}  ({}, {:?})",
         cfg.fqdn(),
         cfg.profile,
-        cfg.mode
+        cfg.client_mode()
     );
     println!("hub        {}", cfg.hub.management_url);
     println!(

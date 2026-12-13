@@ -337,7 +337,11 @@ dialog h2 {
 }
 
 select,
-input[type="text"] {
+textarea,
+input[type="text"],
+input[type="number"],
+input[type="email"],
+input[type="password"] {
   font: inherit;
   padding: 0.4rem 0.5rem;
   border: 1px solid var(--line);
@@ -381,3 +385,88 @@ td {
 .toast.error {
   background: var(--bad);
 }
+
+dialog.wide {
+  width: min(1200px, 96vw);
+}
+
+.scroll {
+  max-height: 45vh;
+  overflow: auto;
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: end;
+}
+
+table.small td,
+table.small th {
+  font-size: 0.85rem;
+}
+
+td.path {
+  max-width: 34rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+tr.click {
+  cursor: pointer;
+}
+
+tr.click:hover {
+  background: var(--bg);
+}
+
+.st2 {
+  color: var(--ok);
+}
+
+.st3 {
+  color: var(--muted);
+}
+
+.st4 {
+  color: var(--warn);
+}
+
+.st5 {
+  color: var(--bad);
+  font-weight: 600;
+}
+
+/* certificate wizard and settings */
+ol.steps { display: flex; gap: .5rem; list-style: none; padding: 0; margin: 0 0 1rem; flex-wrap: wrap; counter-reset: st; }
+ol.steps li { counter-increment: st; padding: .25rem .6rem; border-radius: 999px; background: var(--muted-bg, #eef0f3); color: var(--muted, #667); font-size: .85rem; }
+ol.steps li::before { content: counter(st) ". "; }
+ol.steps li.now { background: var(--accent, #2b6cb0); color: #fff; }
+ol.steps li.done { background: #d7f0dc; color: #1f6b33; }
+p.ok { color: #1f6b33; } p.warn { color: #8a5a00; }
+ul.findings { list-style: none; padding: 0; margin: .5rem 0; font-size: .9rem; }
+ul.findings li { padding: .15rem 0; }
+ul.findings .badge { display: inline-block; min-width: 3.2rem; text-align: center; font-size: .75rem; }
+.f-ok .badge { background: #d7f0dc; color: #1f6b33; }
+.f-info .badge { background: #e6eef9; color: #234; }
+.f-warn .badge { background: #fff1cc; color: #8a5a00; }
+.f-fail .badge { background: #fde0e0; color: #a11; }
+.txtbox { border: 2px solid var(--accent, #2b6cb0); border-radius: .5rem; padding: .75rem 1rem; margin: .75rem 0; }
+.txtbox dd.mono { word-break: break-all; }
+button.small { padding: .1rem .45rem; font-size: .8rem; }
+fieldset { border: 1px solid var(--line, #dde); border-radius: .5rem; padding: .5rem 1rem .75rem; margin: .75rem 0; }
+legend { font-weight: 600; padding: 0 .3rem; }
+label.check { display: flex; gap: .4rem; align-items: baseline; flex-wrap: wrap; }
+label small.hint { display: block; width: 100%; }
+.preview { margin-top: .75rem; }
+ol.steps li.skipped { background: transparent; border: 1px dashed var(--line, #dde); text-decoration: line-through; }
+td > button + button { margin-left: .4rem; }
+
+/* a link to hand on (sign-up, login): whole link in one field + Copy */
+.linkbox { border: 2px solid var(--accent, #2563eb); border-radius: 8px; padding: .8rem 1rem; margin: .8rem 0; background: var(--panel, rgba(37, 99, 235, .06)); }
+.linkbox p { margin: .2rem 0 .5rem; }
+.linkrow { display: flex; gap: .5rem; align-items: center; }
+.linkrow input { flex: 1; min-width: 0; font-size: .95rem; padding: .5rem .6rem; }
+div.error > p { margin: .3rem 0 .5rem; }

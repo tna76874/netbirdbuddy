@@ -144,7 +144,7 @@ pub fn build(cfg: &PeerConfig) -> PeerRequest {
             fqdn: cfg.fqdn(),
             management_url: cfg.hub.management_url.clone(),
             dns_domain: cfg.hub.dns_domain.clone(),
-            mode: cfg.mode,
+            mode: cfg.client_mode(),
             group: group.clone(),
             ports: vec![443],
         },

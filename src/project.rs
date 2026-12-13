@@ -61,6 +61,9 @@ pub fn write_route(dir: &Path, cfg: &PeerConfig) -> Result<()> {
 }
 
 pub fn apply(dir: &Path, cfg: &PeerConfig) -> Result<Vec<String>> {
+    // CrowdSec's web UI gets a host port once (saved in peer.yml)
+    let chosen = crate::crowdsec::ensure_ui_port(dir, cfg)?;
+    let cfg = chosen.as_ref().unwrap_or(cfg);
     let project = load_project(dir, cfg)?;
     let mut notes = vec![];
     let state = dir.join(STATE_DIR);
@@ -116,13 +119,43 @@ pub fn apply(dir: &Path, cfg: &PeerConfig) -> Result<Vec<String>> {
             acme_env.display()
         ));
     }
+    if cfg.gate.on(cfg.profile) {
+        // Pocket ID and oauth2-proxy read these at start; created once, never shown
+        crate::gate::ensure_secrets(&state)?;
+        let (crt, _) = crate::cert::cert_files(dir, cfg);
+        if crt.is_file() && crate::cert::needs_new_domains(dir, cfg) {
+            notes.push(format!(
+                "the gate needs https://{} in the certificate: netbirdbuddy cert (gets *.{} with the same DNS-01 record)",
+                crate::gate::id_fqdn(cfg),
+                cfg.fqdn()
+            ));
+        }
+    }
+    crate::crowdsec::write_files(dir, cfg)?;
+    if cfg.client_mode() == crate::config::ClientMode::Kernel
+        && cfg.mode != crate::config::ClientMode::Kernel
+    {
+        notes.push(
+            "the request log runs NetBird as kernel client (NET_ADMIN, /dev/net/tun): only then \
+             Traefik sees the address of each device. Without /dev/net/tun on this machine: \
+             logging.access: false in peer.yml"
+                .into(),
+        );
+    }
     let gi = state.join(".gitignore");
     if !gi.exists() {
         fsutil::write_atomic(
             &gi,
-            b"# secrets and certificates never go into git\n*.env\nlego/\nbackup/\n",
+            b"# secrets and certificates never go into git\n*.env\nlego/\nbackup/\ncrowdsec/\n",
             None,
         )?;
+    } else if !fs::read_to_string(&gi)?
+        .lines()
+        .any(|l| l.trim() == "crowdsec/")
+    {
+        let mut s = fs::read_to_string(&gi)?;
+        s.push_str("crowdsec/\n");
+        fsutil::write_atomic(&gi, s.as_bytes(), None)?;
     }
 
     // COMPOSE_FILE: plain `docker compose up` uses the overlay

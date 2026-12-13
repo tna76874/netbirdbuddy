@@ -15,6 +15,19 @@ pub fn get(path: &Path, key: &str) -> Option<String> {
     })
 }
 
+/// the keys set in a file (comments and blank lines skipped)
+pub fn keys(path: &Path) -> Option<Vec<String>> {
+    let raw = fs::read_to_string(path).ok()?;
+    Some(
+        raw.lines()
+            .map(str::trim_start)
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim().to_string()))
+            .filter(|k| !k.is_empty())
+            .collect(),
+    )
+}
+
 fn unquote(v: &str) -> String {
     let b = v.as_bytes();
     if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {

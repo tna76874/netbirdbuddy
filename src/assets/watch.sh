@@ -14,6 +14,12 @@
 #
 # Talks to the daemon over its socket in the shared state volume (NB_DAEMON_ADDR). Nothing
 # happens before the peer is registered (config.json) and the start grace is over.
+#
+# WATCH_DEVICES_LOG (set when logging.access is on): every minute, which device is connected
+# with which NetBird address, and from where (P2P: its public address:port; Relayed: the
+# relay). Only changes are written, one line each:
+#   <time> seen|gone <netbird-ip> <device-fqdn> <P2P|Relayed> <endpoint>
+# The request log has the NetBird address; this file tells whose it was at that time.
 set -u
 INTERVAL=${WATCH_INTERVAL:-10}
 RECONNECT_AFTER=${WATCH_RECONNECT_AFTER:-15}
@@ -37,6 +43,36 @@ hub_answers() {
   echo "$out" | grep -q "server returned error"
 }
 
+# connected peers as "<ip> <fqdn> <type> <endpoint>" (netbird status -d, without jq)
+devices() {
+  timeout 10 netbird status -d 2>/dev/null | awk '
+    /^ [^ ].*:$/ { name=$1; sub(/:$/, "", name); ip=""; st=""; conn=""; ep=""; next }
+    /^  NetBird IP:/ { ip=$3 }
+    /^  Status:/ { st=$2 }
+    /^  Connection type:/ { conn=$3 }
+    /^  ICE candidate endpoints/ { n=split($NF, a, "/"); ep=a[n] }
+    /^  Relay server address:/ {
+      relay=$4
+      if (name != "" && ip != "" && st == "Connected") {
+        if (conn == "Relayed") ep="relay:" relay
+        if (ep == "" || ep == "-") ep="-"
+        printf "%s %s %s %s\n", ip, name, conn, ep
+      }
+    }' | sort
+}
+
+devices_log() {
+  [ -n "${WATCH_DEVICES_LOG:-}" ] || return 0
+  cur=$(devices) || return 0
+  ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  {
+    printf '%s\n' "$cur" | grep -vxF -f /tmp/devices.last 2>/dev/null | sed "/^$/d; s/^/$ts seen /"
+    [ -s /tmp/devices.last ] && printf '%s\n' "$cur" > /tmp/devices.cur &&
+      grep -vxF -f /tmp/devices.cur /tmp/devices.last | sed "/^$/d; s/^/$ts gone /"
+  } >> "$WATCH_DEVICES_LOG" 2>/dev/null
+  printf '%s\n' "$cur" > /tmp/devices.last
+}
+
 reconnect() {
   timeout 20 netbird down >/dev/null 2>&1
   if timeout 60 netbird up >/dev/null 2>&1; then
@@ -47,6 +83,8 @@ reconnect() {
 }
 
 start=$(date +%s)
+: > /tmp/devices.last
+ticks=0
 down_since=""
 last_fix=""
 waiting_logged=""
@@ -56,6 +94,11 @@ while :; do
   now=$(date +%s)
   if [ ! -s "$STATE/config.json" ] || [ $((now - start)) -lt "$GRACE" ]; then
     continue
+  fi
+  ticks=$((ticks + INTERVAL))
+  if [ "$ticks" -ge 60 ]; then
+    ticks=0
+    devices_log
   fi
   if connected; then
     # short gaps (also the one of our own reconnect) need nothing

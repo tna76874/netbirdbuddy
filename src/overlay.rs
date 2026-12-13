@@ -16,6 +16,8 @@
 //!   <name>-egress-N  (kernel mode only) socat in that namespace: the project calls
 //!                  https://<fqdn>:<listen> (network alias of nb-<name>) and reaches the
 //!                  other peer through NetBird
+//!   <name>-id, <name>-gate  the gate (gate.rs): Pocket ID at https://id.<fqdn> and
+//!                  oauth2-proxy, asked by Traefik for every request (forwardAuth)
 //!   <service>      ports: !reset []  (no published ports, unless keep_ports)
 
 use anyhow::{bail, Result};
@@ -35,6 +37,9 @@ pub const WATCH_SCRIPT: &str = "watch.sh";
 pub const WATCH_SH: &str = include_str!("assets/watch.sh");
 /// NetBird's daemon socket in its state volume (shared with <name>-watch)
 pub const NB_SOCKET: &str = "unix:///var/lib/netbird/netbird.sock";
+/// where both NetBird images keep the peer's identity (the state volume)
+pub const NB_CONFIG: &str = "/var/lib/netbird/config.json";
+pub const NB_STATE: &str = "/var/lib/netbird";
 
 fn s(v: &str) -> Value {
     Value::String(v.to_string())
@@ -86,6 +91,10 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
         cfg.proxy_service(),
         cfg.ns_service(),
         cfg.watch_service(),
+        crate::gate::id_service(cfg),
+        crate::gate::proxy_service(cfg),
+        crate::crowdsec::service(cfg),
+        crate::crowdsec::ui_service(cfg),
     ] {
         if project.has_service(&name) {
             bail!("the compose project already has a service {name:?}: choose another name");
@@ -102,8 +111,23 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
         ("NB_HOSTNAME", s(&cfg.hostname)),
         ("NB_LOG_FILE", s("console")),
         ("NB_DAEMON_ADDR", s(NB_SOCKET)),
+        // the peer's identity (WireGuard key, peer ID) in the volume, for both images: the
+        // rootless image sets these itself, the kernel image would use /etc/netbird/ inside the
+        // container. Without them a switch netstack -> kernel (request log, CrowdSec) loses the
+        // identity and registers anew: "setup key is invalid" once the one-off key is used.
+        ("NB_CONFIG", s(NB_CONFIG)),
+        ("NB_STATE_DIR", s(NB_STATE)),
     ];
-    let image = match cfg.mode {
+    let gate_on = cfg.gate.on(cfg.profile);
+    // id.<hostname>.<domain> for the gate's Pocket ID (the hub's setup keys allow extra labels);
+    // "" removes a label of an earlier gate
+    let labels = if gate_on {
+        crate::gate::dns_label(cfg)
+    } else {
+        String::new()
+    };
+    env.push(("NB_EXTRA_DNS_LABELS", s(&labels)));
+    let image = match cfg.client_mode() {
         ClientMode::Netstack => {
             env.push(("NB_USE_NETSTACK_MODE", s("true")));
             env.push(("NB_ENABLE_NETSTACK_LOCAL_FORWARDING", s("true")));
@@ -125,7 +149,7 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
         };
         net_map.insert(s(n), v);
     }
-    let ns_svc = map(vec![
+    let mut ns_entries = vec![
         ("image", s(&cfg.images.pause)),
         // never the peer's host name: all containers here share this namespace and its
         // /etc/hosts, and the host name usually equals the app's service name (adsum, wiki):
@@ -140,7 +164,13 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
         ("read_only", Value::Bool(true)),
         ("security_opt", seq(["no-new-privileges:true".into()])),
         ("networks", Value::Mapping(net_map)),
-    ]);
+    ];
+    // the CrowdSec web UI, on the host's loopback only
+    let ports = crate::crowdsec::ns_ports(cfg);
+    if !ports.is_empty() {
+        ns_entries.push(("ports", seq(ports)));
+    }
+    let ns_svc = map(ns_entries);
     let mut nb_svc = vec![
         ("image", s(&image)),
         ("network_mode", s(&in_ns)),
@@ -169,7 +199,7 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
             ]),
         ),
     ];
-    if cfg.mode == ClientMode::Kernel {
+    if cfg.client_mode() == ClientMode::Kernel {
         // NET_RAW: docker grants it by default, podman not (raw socket of the WireGuard interface)
         nb_svc.push((
             "cap_add",
@@ -179,25 +209,25 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
     }
 
     // --- Traefik (TLS from the lego certificate) ------------------------------------------
-    let cmd = vec![
+    let mut cmd = vec![
         "--log.level=INFO".to_string(),
         "--entrypoints.websecure.address=:443".into(),
         "--providers.file.directory=/etc/traefik/dynamic".into(),
         "--providers.file.watch=true".into(),
     ];
+    cmd.extend(crate::crowdsec::traefik_args(cfg));
+    let mut proxy_vols = vec![
+        format!("./{STATE_DIR}/{TRAEFIK_DIR}:/etc/traefik/dynamic:ro"),
+        format!("./{STATE_DIR}/{LEGO_DIR}/certificates:{CERT_MOUNT}:ro"),
+    ];
+    proxy_vols.extend(crate::crowdsec::traefik_volumes(cfg));
     let proxy_svc = map(vec![
         ("image", s(&cfg.images.traefik)),
         ("network_mode", s(&in_ns)),
         ("restart", s("unless-stopped")),
         ("depends_on", seq([nb.clone()])),
         ("command", seq(cmd)),
-        (
-            "volumes",
-            seq([
-                format!("./{STATE_DIR}/{TRAEFIK_DIR}:/etc/traefik/dynamic:ro"),
-                format!("./{STATE_DIR}/{LEGO_DIR}/certificates:{CERT_MOUNT}:ro"),
-            ]),
-        ),
+        ("volumes", seq(proxy_vols)),
     ]);
 
     let mut services = Mapping::new();
@@ -206,6 +236,17 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
     services.insert(s(&cfg.proxy_service()), proxy_svc);
     if cfg.watch.enabled {
         let w = &cfg.watch;
+        let mut watch_vols = vec![
+            format!("{state_vol}:/var/lib/netbird"),
+            format!("./{STATE_DIR}/{WATCH_SCRIPT}:/watch/watch.sh:ro"),
+        ];
+        if cfg.logging.access {
+            watch_vols.push(format!(
+                "{}:{}",
+                crate::crowdsec::logs_volume(cfg),
+                crate::crowdsec::LOG_DIR
+            ));
+        }
         services.insert(
             s(&cfg.watch_service()),
             map(vec![
@@ -224,21 +265,35 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
                     "environment",
                     map(vec![
                         ("NB_DAEMON_ADDR", s(NB_SOCKET)),
+                        ("NB_EXTRA_DNS_LABELS", s(&labels)),
                         ("WATCH_HUB", s(&cfg.hub.management_url)),
                         ("WATCH_INTERVAL", s(&w.interval_s.to_string())),
                         ("WATCH_RECONNECT_AFTER", s(&w.reconnect_after_s.to_string())),
                         ("WATCH_RESTART_AFTER", s(&w.restart_after_s.to_string())),
+                        (
+                            "WATCH_DEVICES_LOG",
+                            s(&if cfg.logging.access {
+                                format!("{}/devices.log", crate::crowdsec::LOG_DIR)
+                            } else {
+                                String::new()
+                            }),
+                        ),
                     ]),
                 ),
-                (
-                    "volumes",
-                    seq([
-                        format!("{state_vol}:/var/lib/netbird"),
-                        format!("./{STATE_DIR}/{WATCH_SCRIPT}:/watch/watch.sh:ro"),
-                    ]),
-                ),
+                ("volumes", seq(watch_vols)),
             ]),
         );
+    }
+
+    if gate_on {
+        for (name, svc) in crate::gate::services(cfg) {
+            services.insert(s(&name), svc);
+        }
+    }
+    if cfg.crowdsec.enabled {
+        for (name, svc) in crate::crowdsec::services(cfg) {
+            services.insert(s(&name), svc);
+        }
     }
 
     // --- egress (kernel mode) -------------------------------------------------------------
@@ -282,6 +337,12 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
 
     let mut volumes = Mapping::new();
     volumes.insert(s(&state_vol), Value::Mapping(Mapping::new()));
+    if gate_on {
+        volumes.insert(s(&crate::gate::volume(cfg)), Value::Mapping(Mapping::new()));
+    }
+    for v in crate::crowdsec::volumes(cfg) {
+        volumes.insert(s(&v), Value::Mapping(Mapping::new()));
+    }
 
     let doc = map(vec![
         ("services", Value::Mapping(services)),
@@ -318,17 +379,48 @@ pub fn traefik_route(cfg: &PeerConfig) -> Result<String> {
             )]),
         ));
     }
-    let mws = cfg.security.middlewares(&cfg.name);
+    let mut mws = cfg.security.middlewares(&cfg.name);
+    if cfg.crowdsec.enabled {
+        // first: a banned address gets nothing else, not even the login page
+        mws.insert(0, crate::crowdsec::middleware(cfg));
+    }
+    let sec_names: Vec<String> = mws.iter().map(|m| m.0.clone()).collect();
+    let tls_ref = map(vec![("options", s(&cfg.name))]);
+    let gate = cfg
+        .gate
+        .on(cfg.profile)
+        .then(|| crate::gate::routes(cfg, &sec_names, &tls_ref));
+    let mut app_mws = sec_names.clone();
+    if gate.is_some() {
+        // last: what the limits refuse never reaches the gate
+        app_mws.push(crate::gate::forward_auth_name(cfg));
+    }
     let mut router = vec![
         ("rule", s(&format!("Host(`{}`)", cfg.fqdn()))),
         ("entryPoints", seq(["websecure".into()])),
         ("service", s(&cfg.name)),
-        ("tls", map(vec![("options", s(&cfg.name))])),
+        ("tls", tls_ref.clone()),
     ];
-    if !mws.is_empty() {
-        router.push(("middlewares", seq(mws.iter().map(|m| m.0.clone()))));
+    if gate.is_some() {
+        router.push(("priority", Value::Number(1.into())));
     }
-    http.insert(0, ("routers", map(vec![(cfg.name.as_str(), map(router))])));
+    if !app_mws.is_empty() {
+        router.push(("middlewares", seq(app_mws)));
+    }
+    let mut routers = Mapping::new();
+    routers.insert(s(&cfg.name), map(router));
+    let mut services = Mapping::new();
+    services.insert(s(&cfg.name), map(vec![("loadBalancer", map(lb))]));
+    if let Some(g) = gate {
+        for (k, v) in g.routers {
+            routers.insert(s(&k), v);
+        }
+        for (k, v) in g.services {
+            services.insert(s(&k), v);
+        }
+        mws.extend(g.middlewares);
+    }
+    http.insert(0, ("routers", Value::Mapping(routers)));
     if !mws.is_empty() {
         let mut mm = Mapping::new();
         for (k, v) in mws {
@@ -336,16 +428,7 @@ pub fn traefik_route(cfg: &PeerConfig) -> Result<String> {
         }
         http.push(("middlewares", Value::Mapping(mm)));
     }
-    http.insert(
-        1,
-        (
-            "services",
-            map(vec![(
-                cfg.name.as_str(),
-                map(vec![("loadBalancer", map(lb))]),
-            )]),
-        ),
-    );
+    http.insert(1, ("services", Value::Mapping(services)));
     let fqdn = cfg.fqdn();
     let tls = map(vec![
         (
@@ -389,7 +472,13 @@ networks:
     #[test]
     fn netstack_overlay() {
         let p = Project::parse(PROJECT).unwrap();
-        let out = render(&sample(), &p).unwrap();
+        let mut c = sample();
+        // the request log (default) needs the kernel client: netstack only without it
+        assert!(render(&c, &p).unwrap().contains("NET_ADMIN"));
+        c.logging.access = false;
+        let out = render(&c, &p).unwrap();
+        assert!(!out.contains("--accesslog"));
+        assert!(!out.contains("wiki-crowdsec"));
         assert!(out.contains("netbird:0.84.0-rootless"), "{out}");
         assert!(out.contains("NB_USE_NETSTACK_MODE"));
         assert!(!out.contains("NET_ADMIN"));
@@ -418,6 +507,17 @@ networks:
             w["environment"]["WATCH_HUB"].as_str(),
             Some("https://netbird.example.org")
         );
+        // the gate: Pocket ID + oauth2-proxy in the namespace, the extra DNS label
+        assert_eq!(
+            doc["services"]["nb-wiki"]["environment"]["NB_EXTRA_DNS_LABELS"].as_str(),
+            Some("id.wiki")
+        );
+        assert_eq!(
+            doc["services"]["wiki-id"]["network_mode"].as_str(),
+            Some("service:wiki-ns")
+        );
+        assert!(doc["services"]["wiki-gate"]["command"].is_sequence());
+        assert!(doc["volumes"].get("wiki-gate").is_some());
         let mut off = sample();
         off.watch.enabled = false;
         let o: Value = serde_yaml::from_str(&render(&off, &p).unwrap()).unwrap();
@@ -444,6 +544,12 @@ networks:
         let out = render(&c, &p).unwrap();
         assert!(!out.contains("!reset"));
         assert!(out.contains("NET_ADMIN") && out.contains("/dev/net/tun"));
+        // the identity stays in the volume when the mode changes (netstack <-> kernel)
+        assert!(
+            out.contains("NB_CONFIG: /var/lib/netbird/config.json"),
+            "{out}"
+        );
+        assert!(out.contains("NB_STATE_DIR: /var/lib/netbird"), "{out}");
         assert!(out.contains("TCP-LISTEN:8443,fork,reuseaddr"));
         assert!(out.contains("TCP:ai.nb.example.org:443"));
         assert!(out.contains("- ai.nb.example.org"), "alias: {out}");
@@ -462,15 +568,100 @@ networks:
     }
 
     #[test]
+    fn crowdsec_overlay() {
+        let p = Project::parse(PROJECT).unwrap();
+        let mut c = sample();
+        c.crowdsec.enabled = true;
+        c.crowdsec.ui_port = 39100;
+        let out = render(&c, &p).unwrap();
+        let doc: Value = serde_yaml::from_str(&out).unwrap();
+        let sv = &doc["services"];
+        // the kernel client: Traefik sees the address of each device
+        assert_eq!(
+            sv["nb-wiki"]["image"].as_str(),
+            Some("docker.io/netbirdio/netbird:0.84.0")
+        );
+        assert!(out.contains("NET_ADMIN"));
+        assert!(!out.contains("NB_USE_NETSTACK_MODE"));
+        assert_eq!(
+            sv["wiki-ns"]["ports"][0].as_str(),
+            Some("127.0.0.1:39100:3000")
+        );
+        assert!(sv["wiki-crowdsec"]["image"].is_string());
+        assert!(sv["wiki-crowdsec-ui"]["image"].is_string());
+        let cmd = sv["wiki-proxy"]["command"].as_sequence().unwrap();
+        assert!(cmd
+            .iter()
+            .any(|x| x.as_str() == Some("--accesslog.format=json")));
+        let vols = sv["wiki-proxy"]["volumes"].as_sequence().unwrap();
+        assert!(vols
+            .iter()
+            .any(|v| v.as_str() == Some("wiki-logs:/var/log/netbirdbuddy")));
+        assert_eq!(
+            sv["wiki-watch"]["environment"]["WATCH_DEVICES_LOG"].as_str(),
+            Some("/var/log/netbirdbuddy/devices.log")
+        );
+        for v in [
+            "wiki-logs",
+            "wiki-crowdsec-db",
+            "wiki-crowdsec-config",
+            "wiki-crowdsec-ui",
+        ] {
+            assert!(doc["volumes"].get(v).is_some(), "{v}");
+        }
+        c.crowdsec.enabled = false;
+        c.logging.access = false;
+        let doc: Value = serde_yaml::from_str(&render(&c, &p).unwrap()).unwrap();
+        assert!(doc["services"].get("wiki-crowdsec").is_none());
+        assert!(doc["services"]["wiki-ns"].get("ports").is_none());
+        assert!(doc["volumes"].get("wiki-logs").is_none());
+    }
+
+    #[test]
     fn route() {
-        let out = traefik_route(&sample()).unwrap();
+        let mut with_cs = sample();
+        with_cs.crowdsec.enabled = true;
+        let out = traefik_route(&with_cs).unwrap();
         assert!(out.contains("Host(`wiki.nb.example.org`)"));
         assert!(out.contains("http://app:8080"));
         assert!(out.contains("/certs/wiki.nb.example.org.crt"));
         // default security: rate limit + headers, TLS 1.2 minimum
         let doc: Value = serde_yaml::from_str(&out).unwrap();
         let mws = &doc["http"]["routers"]["wiki"]["middlewares"];
-        assert_eq!(mws.as_sequence().unwrap().len(), 2, "{out}");
+        // CrowdSec first, rate limit, headers, then the gate (web: on by default)
+        assert_eq!(mws.as_sequence().unwrap().len(), 4, "{out}");
+        assert_eq!(mws[0].as_str(), Some("wiki-crowdsec"));
+        assert_eq!(mws[3].as_str(), Some("wiki-gate"));
+        assert_eq!(
+            doc["http"]["middlewares"]["wiki-crowdsec"]["plugin"]["crowdsec"]["crowdsecMode"]
+                .as_str(),
+            Some("stream")
+        );
+        // the gate's own routers are protected by CrowdSec too
+        assert_eq!(
+            doc["http"]["routers"]["wiki-id"]["middlewares"][0].as_str(),
+            Some("wiki-crowdsec")
+        );
+        assert!(doc["http"]["middlewares"]["wiki-gate"]["forwardAuth"]["address"].is_string());
+        assert_eq!(
+            doc["http"]["routers"]["wiki-id"]["rule"].as_str(),
+            Some("Host(`id.wiki.nb.example.org`)")
+        );
+        assert_eq!(
+            doc["http"]["services"]["wiki-id"]["loadBalancer"]["servers"][0]["url"].as_str(),
+            Some("http://127.0.0.1:1411")
+        );
+        let mut off = with_cs.clone();
+        off.gate.enabled = Some(false);
+        let o: Value = serde_yaml::from_str(&traefik_route(&off).unwrap()).unwrap();
+        assert_eq!(
+            o["http"]["routers"]["wiki"]["middlewares"]
+                .as_sequence()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(o["http"]["routers"].get("wiki-id").is_none());
         assert!(doc["http"]["middlewares"]["wiki-ratelimit"]["rateLimit"]["average"].is_number());
         assert_eq!(
             doc["tls"]["options"]["wiki"]["minVersion"].as_str(),

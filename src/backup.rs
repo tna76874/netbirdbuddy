@@ -277,7 +277,7 @@ impl Restic {
             None => None,
             Some(peer) => {
                 let (e, pc) = crate::registry::open(peer)?;
-                if pc.mode != ClientMode::Kernel {
+                if pc.client_mode() != ClientMode::Kernel {
                     bail!(
                         "repository {}: via {peer} needs a kernel peer (netstack peers cannot reach out)",
                         repo.name

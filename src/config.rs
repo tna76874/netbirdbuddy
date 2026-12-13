@@ -89,6 +89,37 @@ pub struct Images {
     pub lego: String,
     #[serde(default = "default_pause")]
     pub pause: String,
+    #[serde(default = "default_pocket_id")]
+    pub pocket_id: String,
+    #[serde(default = "default_oauth2_proxy")]
+    pub oauth2_proxy: String,
+    #[serde(default = "default_crowdsec")]
+    pub crowdsec: String,
+    #[serde(default = "default_crowdsec_ui")]
+    pub crowdsec_ui: String,
+    /// version of the Traefik plugin (github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin)
+    #[serde(default = "default_bouncer")]
+    pub crowdsec_bouncer: String,
+}
+
+fn default_crowdsec() -> String {
+    crate::crowdsec::DEFAULT_CROWDSEC_IMAGE.into()
+}
+
+fn default_crowdsec_ui() -> String {
+    crate::crowdsec::DEFAULT_UI_IMAGE.into()
+}
+
+fn default_bouncer() -> String {
+    crate::crowdsec::DEFAULT_BOUNCER_VERSION.into()
+}
+
+fn default_pocket_id() -> String {
+    crate::gate::DEFAULT_POCKET_ID_IMAGE.into()
+}
+
+fn default_oauth2_proxy() -> String {
+    crate::gate::DEFAULT_OAUTH2_PROXY_IMAGE.into()
 }
 
 fn default_lego() -> String {
@@ -146,6 +177,11 @@ impl Default for Images {
             socat: DEFAULT_SOCAT_IMAGE.into(),
             lego: DEFAULT_LEGO_IMAGE.into(),
             pause: DEFAULT_PAUSE_IMAGE.into(),
+            pocket_id: default_pocket_id(),
+            oauth2_proxy: default_oauth2_proxy(),
+            crowdsec: default_crowdsec(),
+            crowdsec_ui: default_crowdsec_ui(),
+            crowdsec_bouncer: default_bouncer(),
         }
     }
 }
@@ -214,6 +250,18 @@ pub struct PeerConfig {
     /// reconnect after an outage of the hub (compose service <name>-watch)
     #[serde(default)]
     pub watch: Watch,
+    /// login with a passkey in front of the service (Pocket ID + oauth2-proxy)
+    #[serde(default)]
+    pub gate: crate::gate::Gate,
+    /// updates of the overlay's images (NetBird, Traefik, gate): `netbirdbuddy update`
+    #[serde(default)]
+    pub updates: crate::imgupdate::Updates,
+    /// the request log (Traefik access log, devices.log) and its rotation
+    #[serde(default)]
+    pub logging: crate::crowdsec::Logging,
+    /// CrowdSec: bans addresses that attack the service (needs the kernel client)
+    #[serde(default)]
+    pub crowdsec: crate::crowdsec::Crowdsec,
     /// profile backup: peer names that may store backups here (request backup.clients;
     /// every peer in backup-clients may anyway)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -307,6 +355,17 @@ impl PeerConfig {
         format!("{}-proxy", self.name)
     }
 
+    /// the NetBird client that runs: kernel when the request log or CrowdSec is on. In netstack
+    /// mode NetBird hands every connection to Traefik from 127.0.0.1: the log would not know
+    /// the device, and a ban would hit everyone
+    pub fn client_mode(&self) -> ClientMode {
+        if self.crowdsec.enabled || self.logging.access {
+            ClientMode::Kernel
+        } else {
+            self.mode
+        }
+    }
+
     pub fn ns_service(&self) -> String {
         format!("{}-ns", self.name)
     }
@@ -357,6 +416,9 @@ impl PeerConfig {
             }
         }
         self.security.validate()?;
+        self.gate.validate(self.profile)?;
+        self.logging.validate()?;
+        self.crowdsec.validate(&self.logging)?;
         if !self.backup_clients.is_empty() && self.profile != Profile::Backup {
             bail!("backup_clients: only for profile backup");
         }
@@ -372,7 +434,7 @@ impl PeerConfig {
         if self.acme.resolvers.is_empty() {
             bail!("acme.resolvers is empty");
         }
-        if !self.egress.is_empty() && self.mode != ClientMode::Kernel {
+        if !self.egress.is_empty() && self.client_mode() != ClientMode::Kernel {
             bail!("egress needs mode: kernel (netstack can only be reached, not reach out)");
         }
         for e in &self.egress {
@@ -547,6 +609,10 @@ pub mod tests {
             backend: None,
             security: Default::default(),
             watch: Watch::default(),
+            gate: Default::default(),
+            updates: Default::default(),
+            logging: Default::default(),
+            crowdsec: Default::default(),
             backup_clients: vec![],
         }
     }
@@ -639,6 +705,9 @@ pub mod tests {
             listen: 8443,
             group: None,
         });
+        // the request log (default) runs the kernel client anyway
+        c.validate().unwrap();
+        c.logging.access = false;
         assert!(c.validate().is_err());
         c.mode = ClientMode::Kernel;
         c.validate().unwrap();

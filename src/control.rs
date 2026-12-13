@@ -77,6 +77,10 @@ pub fn is_overlay_service(cfg: &PeerConfig, svc: &str) -> bool {
         || svc == cfg.nb_service()
         || svc == cfg.proxy_service()
         || svc == cfg.watch_service()
+        || svc == crate::gate::id_service(cfg)
+        || svc == crate::gate::proxy_service(cfg)
+        || svc == crate::crowdsec::service(cfg)
+        || svc == crate::crowdsec::ui_service(cfg)
         || svc
             .strip_prefix(&format!("{}-", cfg.egress_service()))
             .is_some_and(|n| n.parse::<u32>().is_ok())
@@ -134,6 +138,18 @@ pub fn parse_ps(raw: &str) -> Vec<Container> {
         .collect();
     out.sort_by(|a, b| a.service.cmp(&b.service));
     out
+}
+
+/// the peer runs: its NetBird container is up. A changed setting is then brought to the
+/// containers at once; otherwise it only waits in peer.yml for the next start (a new peer
+/// without setup key or certificate must not be started by a setting).
+pub fn is_running(rt: Runtime, dir: &Path, cfg: &PeerConfig) -> bool {
+    containers(rt, dir)
+        .map(|cs| {
+            cs.iter()
+                .any(|c| c.service == cfg.nb_service() && c.state == "running")
+        })
+        .unwrap_or(false)
 }
 
 pub fn containers(rt: Runtime, dir: &Path) -> Result<Vec<Container>> {
@@ -211,15 +227,46 @@ pub fn start(rt: Runtime, dir: &Path, cfg: &PeerConfig) -> Result<String> {
 /// containers in its namespace exist ("has dependent containers"); docker compose handles
 /// that itself. Then: down (volumes stay) and up again.
 pub fn up(rt: Runtime, dir: &Path) -> Result<String> {
-    match compose(rt, dir, &["up", "-d"]) {
-        Ok(out) => Ok(out),
+    let mut out = match compose(rt, dir, &["up", "-d"]) {
+        Ok(out) => out,
         Err(e) if format!("{e:#}").contains("dependent containers") => {
             let mut out = compose(rt, dir, &["down", "--remove-orphans"])?;
             out.push_str(&compose(rt, dir, &["up", "-d"])?);
-            Ok(out)
+            out
         }
-        Err(e) => Err(e),
+        Err(e) => return Err(e),
+    };
+    out.push_str(&after_start(rt, dir));
+    Ok(out)
+}
+
+/// after every start: what lives in the databases of the started containers (the OIDC
+/// client of the login layer in Pocket ID, the web UI user of CrowdSec). Every way of
+/// starting goes through here (CLI, dashboard, rejoin, restore, update), not only
+/// `netbirdbuddy up`. Never fails: problems come back as warning lines.
+pub fn after_start(rt: Runtime, dir: &Path) -> String {
+    let Ok(cfg) = crate::config::load(dir) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if cfg.crowdsec.enabled {
+        if let Err(e) = crate::crowdsec::after_up(rt, dir, &cfg) {
+            out.push_str(&format!("warning: CrowdSec web UI: {e:#}\n"));
+        }
     }
+    if cfg.gate.on(cfg.profile) {
+        match crate::gate::after_up(rt, dir, &cfg) {
+            Ok(()) => out.push_str(&format!(
+                "login layer: https://{} (registration {})\n",
+                crate::gate::id_fqdn(&cfg),
+                cfg.gate.registration
+            )),
+            Err(e) => out.push_str(&format!(
+                "warning: login layer (Pocket ID) not set up: {e:#}\n  repair: netbirdbuddy gate repair\n"
+            )),
+        }
+    }
+    out
 }
 
 pub fn stop(rt: Runtime, dir: &Path) -> Result<String> {
@@ -228,7 +275,9 @@ pub fn stop(rt: Runtime, dir: &Path) -> Result<String> {
 
 /// the namespace belongs to <name>-ns, so the order does not matter
 pub fn restart(rt: Runtime, dir: &Path) -> Result<String> {
-    compose(rt, dir, &["restart"])
+    let mut out = compose(rt, dir, &["restart"])?;
+    out.push_str(&after_start(rt, dir));
+    Ok(out)
 }
 
 pub fn logs(rt: Runtime, dir: &Path, tail: u32, service: Option<&str>) -> Result<String> {
