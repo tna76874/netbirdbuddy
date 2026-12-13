@@ -243,12 +243,14 @@ pub fn archive(
         ));
         // the archive holds secrets: 0600 from the start
         let file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&out)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&out)
                 .with_context(|| format!("{}", out.display()))?
         };
         let st = c
