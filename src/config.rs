@@ -157,6 +157,38 @@ pub struct PeerConfig {
     /// hands over in the handover file (`netbirdbuddy import`)
     #[serde(default, skip_serializing_if = "Credentials::is_empty")]
     pub credentials: Credentials,
+    /// model server (profile ai-backend): the hub enters these models into its AI gateway
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<Backend>,
+}
+
+/// what an ai-backend peer serves; the hub's AI gateway offers each model by this name
+/// at https://<fqdn>/v1 (no moderator work)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backend {
+    pub kind: BackendKind,
+    /// model names as the server knows them (= the "model" the clients send)
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendKind {
+    /// Ollama (OpenAI-compatible API under /v1)
+    Ollama,
+    /// any OpenAI-compatible server (vLLM, llama.cpp server, LocalAI, ...)
+    Openai,
+}
+
+pub const MAX_MODELS: usize = 50;
+
+/// a model name the hub accepts (same rule as the hub's filter_plugins/peer_credentials.py)
+pub fn valid_model(m: &str) -> bool {
+    let mut c = m.chars();
+    matches!(c.next(), Some(f) if f.is_ascii_alphanumeric())
+        && m.len() <= 120
+        && m.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:/@+-".contains(c))
 }
 
 /// Credentials the hub creates for the peer. Asked for in the peer request, delivered in
@@ -291,6 +323,22 @@ impl PeerConfig {
                 }
             }
         }
+        if let Some(b) = &self.backend {
+            if self.profile != Profile::AiBackend {
+                bail!("backend: only for profile ai-backend");
+            }
+            if b.models.is_empty() || b.models.len() > MAX_MODELS {
+                bail!("backend.models: 1 to {MAX_MODELS} model names");
+            }
+            for (i, m) in b.models.iter().enumerate() {
+                if !valid_model(m) {
+                    bail!("backend.models: {m:?} is not a model name (letters, digits, ._:/@+-)");
+                }
+                if b.models[..i].contains(m) {
+                    bail!("backend.models: {m:?} listed twice");
+                }
+            }
+        }
         for (k, v) in &self.credentials.env {
             if !CREDENTIAL_VALUES.contains(&k.as_str()) {
                 bail!(
@@ -417,7 +465,30 @@ pub mod tests {
             images: Images::default(),
             contact: None,
             credentials: Credentials::default(),
+            backend: None,
         }
+    }
+
+    #[test]
+    fn backend_checked() {
+        let mut c = sample();
+        c.backend = Some(Backend {
+            kind: BackendKind::Ollama,
+            models: vec!["llama3.2:3b".into()],
+        });
+        assert!(c.validate().is_err(), "backend on a web peer");
+        c.profile = Profile::AiBackend;
+        c.validate().unwrap();
+        for bad in ["", "a b", "*", "-x", "llama3.2:3b"] {
+            let mut d = c.clone();
+            d.backend.as_mut().unwrap().models.push(bad.into());
+            assert!(d.validate().is_err(), "{bad:?}");
+        }
+        let y = serde_yaml::to_string(&c).unwrap();
+        assert!(y.contains("kind: ollama"), "{y}");
+        assert!(!serde_yaml::to_string(&sample())
+            .unwrap()
+            .contains("backend"));
     }
 
     #[test]

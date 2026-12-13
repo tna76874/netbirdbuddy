@@ -45,6 +45,8 @@ pub struct Template {
     pub next_steps: &'static [&'static str],
     /// what the peer request asks the hub for (peer.yml `credentials`)
     pub credentials: Option<TemplateCredentials>,
+    /// model server: peer.yml `backend` (kind, models from the answer MODELS)
+    pub backend: Option<crate::config::BackendKind>,
 }
 
 /// credentials the hub creates for a template's project (handover file)
@@ -88,6 +90,7 @@ pub const TEMPLATES: &[Template] = &[Template {
         "identity provider: client with redirect URI https://{{FQDN}}/api/auth/callback (the users' browsers reach it, adsum reaches the issuer over the internet)",
     ],
     credentials: None,
+    backend: None,
 },
 Template {
     name: "openwebui",
@@ -133,6 +136,34 @@ Template {
             ("oidc_client_secret", "OPENWEBUI_OIDC_CLIENT_SECRET"),
         ],
     }),
+    backend: None,
+},
+Template {
+    name: "ollama",
+    description: "Ollama model server for the hub's AI gateway (the hub offers its models to the users)",
+    url: "https://ollama.com",
+    files: &[
+        File { path: "compose.yaml", content: include_str!("../templates/ollama/compose.yaml"), mode: 0o644 },
+    ],
+    dirs: &["models"],
+    questions: &[
+        Question { key: "MODELS", prompt: "models (comma separated, names as in https://ollama.com/library)", default: Some("llama3.2:3b"), secret: false },
+    ],
+    random_env: &[],
+    answer_env: &[("OLLAMA_MODELS", "MODELS_LIST")],
+    empty_env: &[],
+    uid_env: None,
+    service: "ollama",
+    port: 11434,
+    profile: Profile::AiBackend,
+    hostname: "ollama",
+    next_steps: &[
+        "the request lists the models {{MODELS_LIST}}: the hub's AI gateway offers them by these names (no moderator work)",
+        "only the hub's AI gateway reaches this peer (NetBird policy); the models download on the first start (several GB)",
+        "a GPU: see the comment in compose.yaml; without one, small models (1-4 B parameters) are usable",
+    ],
+    credentials: None,
+    backend: Some(crate::config::BackendKind::Ollama),
 }];
 
 pub fn find(name: &str) -> Result<&'static Template> {
@@ -161,6 +192,27 @@ pub fn fill(text: &str, vars: &BTreeMap<String, String>) -> Result<String> {
     Ok(out)
 }
 
+/// the answer MODELS as a list (comma or space separated), each checked like the hub does
+pub fn models(answer: &str) -> Result<Vec<String>> {
+    let mut out: Vec<String> = vec![];
+    for m in answer
+        .split([',', ' ', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !crate::config::valid_model(m) {
+            bail!("model {m:?}: letters, digits and ._:/@+- only");
+        }
+        if !out.iter().any(|o| o == m) {
+            out.push(m.to_string());
+        }
+    }
+    if out.is_empty() || out.len() > crate::config::MAX_MODELS {
+        bail!("models: 1 to {} names", crate::config::MAX_MODELS);
+    }
+    Ok(out)
+}
+
 pub fn random_hex(bytes: usize) -> Result<String> {
     let mut buf = vec![0u8; bytes];
     getrandom::getrandom(&mut buf).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
@@ -168,8 +220,12 @@ pub fn random_hex(bytes: usize) -> Result<String> {
 }
 
 /// derived and checked values: ADMINS -> ADMINS_JSON, OIDC_ISSUER without a trailing /,
-/// DEFAULT_ROLE user|pending
+/// DEFAULT_ROLE user|pending, MODELS -> MODELS_LIST (space separated, checked)
 pub fn derive(vars: &mut BTreeMap<String, String>) -> Result<()> {
+    if let Some(m) = vars.get("MODELS").cloned() {
+        let list = models(&m)?;
+        vars.insert("MODELS_LIST".into(), list.join(" "));
+    }
     if let Some(i) = vars.get_mut("OIDC_ISSUER") {
         *i = i.trim().trim_end_matches('/').to_string();
         if !i.starts_with("https://") {
@@ -323,6 +379,30 @@ mod tests {
         assert!(derive(&mut bad).is_err());
         bad.insert("DEFAULT_ROLE".into(), "user".into());
         bad.insert("OIDC_ISSUER".into(), "http://idp".into());
+        assert!(derive(&mut bad).is_err());
+    }
+
+    #[test]
+    fn ollama_renders() {
+        let t = find("ollama").unwrap();
+        assert_eq!(t.profile, Profile::AiBackend);
+        let mut v = BTreeMap::new();
+        v.insert("FQDN".into(), "ollama.nb.example.org".into());
+        v.insert(
+            "MODELS".into(),
+            "llama3.2:3b, qwen2.5:1.5b llama3.2:3b".into(),
+        );
+        derive(&mut v).unwrap();
+        assert_eq!(v["MODELS_LIST"], "llama3.2:3b qwen2.5:1.5b");
+        let d = tempfile::tempdir().unwrap();
+        write(t, d.path(), &v).unwrap();
+        let p = crate::compose::Project::load(&d.path().join("compose.yaml")).unwrap();
+        let svc = p.service("ollama").unwrap();
+        assert!(!svc.published && svc.ports == vec![11434]);
+        let mut bad = BTreeMap::new();
+        bad.insert("MODELS".into(), "a b*".into());
+        assert!(derive(&mut bad).is_err());
+        bad.insert("MODELS".into(), " , ".into());
         assert!(derive(&mut bad).is_err());
     }
 

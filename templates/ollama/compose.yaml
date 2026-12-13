@@ -1,0 +1,41 @@
+# Ollama (https://ollama.com), created by `netbirdbuddy new ollama`.
+# A model server for the hub's AI gateway (agentgateway). No published ports: netbirdbuddy
+# makes it a NetBird peer (compose.netbird.yml, profile ai-backend), reachable at
+# https://{{FQDN}} – and only by the hub's AI gateway (NetBird policy).
+# The peer request lists the models ({{MODELS_LIST}}); the hub enters them into its gateway,
+# users pick them in their chat (e.g. Open WebUI) by these names.
+#
+#   start:   docker compose up -d        (COMPOSE_FILE in .env adds the NetBird overlay)
+#   models:  ollama-pull downloads the listed models on every start (fast when present).
+#            More models: add them in .netbirdbuddy/peer.yml (backend.models) and here
+#            (OLLAMA_MODELS in .env), then netbirdbuddy export and send the request again.
+#   logs:    docker compose logs -f ollama
+#   GPU (NVIDIA, nvidia-container-toolkit): uncomment "deploy" below
+services:
+  ollama:
+    image: docker.io/ollama/ollama:latest
+    restart: unless-stopped
+    expose: ["11434"]
+    volumes:
+      - type: bind
+        source: ./models
+        target: /root/.ollama
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      # keep a model loaded this long after the last request
+      OLLAMA_KEEP_ALIVE: 30m
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+
+  ollama-pull:
+    image: docker.io/ollama/ollama:latest
+    restart: "no"
+    depends_on: [ollama]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - 'for m in $$OLLAMA_MODELS; do echo "pull $$m"; ollama pull "$$m" || exit 1; done'
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      OLLAMA_MODELS: ${OLLAMA_MODELS:?run netbirdbuddy new}

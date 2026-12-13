@@ -188,6 +188,13 @@ struct InitArgs {
     /// keep the published ports of the service
     #[arg(long)]
     keep_ports: bool,
+    /// profile ai-backend: the models the server offers (comma separated; the hub enters
+    /// them into its AI gateway). Kind: --backend-kind
+    #[arg(long)]
+    models: Option<String>,
+    /// profile ai-backend: ollama or openai (OpenAI-compatible: vLLM, llama.cpp, ...)
+    #[arg(long, value_parser = ["ollama", "openai"])]
+    backend_kind: Option<String>,
     /// contact for the hub admin (e-mail)
     #[arg(long)]
     contact: Option<String>,
@@ -613,7 +620,46 @@ fn init(dir: &Path, a: &InitArgs, preset: Option<&templates::Template>) -> Resul
         images: config::Images::default(),
         contact: a.contact.clone(),
         credentials: config::Credentials::default(),
+        backend: None,
     };
+    let mut cfg = cfg;
+    // a template sets its backend itself (new_from_template)
+    if cfg.profile == Profile::AiBackend && preset.is_none() {
+        let models = match &a.models {
+            Some(m) => m.clone(),
+            None if ui::interactive() && !a.yes => ui::input(
+                "models the server offers (comma separated; empty = a moderator enters them)",
+                Some(String::new()),
+            )?,
+            None => String::new(),
+        };
+        if !models.trim().is_empty() {
+            let kind = match a.backend_kind.as_deref() {
+                Some("openai") => config::BackendKind::Openai,
+                Some(_) => config::BackendKind::Ollama,
+                None if ui::interactive() && !a.yes => {
+                    if ui::select(
+                        "kind of model server",
+                        &[
+                            "Ollama".to_string(),
+                            "OpenAI-compatible (vLLM, llama.cpp, ...)".to_string(),
+                        ],
+                        0,
+                    )? == 0
+                    {
+                        config::BackendKind::Ollama
+                    } else {
+                        config::BackendKind::Openai
+                    }
+                }
+                None => config::BackendKind::Ollama,
+            };
+            cfg.backend = Some(config::Backend {
+                kind,
+                models: templates::models(&models)?,
+            });
+        }
+    }
     cfg.validate()?;
     config::save(dir, &cfg)?;
     if cfg.mode == ClientMode::Kernel {
@@ -712,6 +758,13 @@ fn finish(dir: &Path, cfg: &PeerConfig, a: &InitArgs) -> Result<()> {
             );
         }
     }
+    if let Some(b) = &cfg.backend {
+        println!(
+            "  the request offers the models {} to the hub's AI gateway (https://{}/v1)",
+            b.models.join(", "),
+            cfg.fqdn()
+        );
+    }
     if let Some(c) = export::credentials_request(cfg) {
         let mut asks = vec![];
         if c.ai_gateway {
@@ -800,6 +853,14 @@ fn new_from_template(dir: &Path, name: &str, a: &InitArgs) -> Result<()> {
                 .map(|(v, e)| (v.to_string(), e.to_string()))
                 .collect(),
         };
+        config::save(dir, &cfg)?;
+    }
+    if let Some(kind) = t.backend {
+        cfg.backend = Some(config::Backend {
+            kind,
+            models: templates::models(vars.get("MODELS").map(String::as_str).unwrap_or(""))?,
+        });
+        cfg.validate()?;
         config::save(dir, &cfg)?;
     }
     vars.insert("FQDN".into(), cfg.fqdn());

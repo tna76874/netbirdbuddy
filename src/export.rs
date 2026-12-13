@@ -33,6 +33,9 @@ pub struct PeerRequest {
     /// what the hub creates for the peer and sends back in the handover file
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<CredentialsRequest>,
+    /// model server: the models the hub's AI gateway offers from it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<crate::config::Backend>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +164,10 @@ pub fn build(cfg: &PeerConfig) -> PeerRequest {
         },
         hub_tasks: {
             let mut t = cfg.profile.hub_tasks(&cfg.fqdn(), &cfg.hub.dns_domain);
+            if cfg.backend.is_some() {
+                // the hub enters the models into its gateway itself (backend:)
+                t.retain(|x| !x.contains("a moderator adds a provider"));
+            }
             if let Some(r) = delegate_record(cfg) {
                 t.push(format!(
                     "DNS: in the public zone of {} create once: {r}  (the peer's DNS provider writes the \
@@ -172,6 +179,7 @@ pub fn build(cfg: &PeerConfig) -> PeerRequest {
         },
         contact: cfg.contact.clone(),
         credentials: credentials_request(cfg),
+        backend: cfg.backend.clone(),
     }
 }
 
@@ -245,6 +253,18 @@ mod tests {
             r.credentials.unwrap().oidc.unwrap().redirect_uris,
             vec!["https://wiki.nb.example.org/oauth/oidc/callback"]
         );
+        // a model server with backend: no hand work for moderators
+        let mut b = sample();
+        b.profile = Profile::AiBackend;
+        assert!(build(&b).hub_tasks.iter().any(|t| t.contains("moderator")));
+        b.backend = Some(crate::config::Backend {
+            kind: crate::config::BackendKind::Ollama,
+            models: vec!["llama3.2:3b".into()],
+        });
+        let r = build(&b);
+        assert!(!r.hub_tasks.iter().any(|t| t.contains("moderator")));
+        assert!(render(&b).unwrap().contains("- llama3.2:3b"));
+        assert_eq!(r.backend.unwrap().models, vec!["llama3.2:3b"]);
         // a web peer without credentials asks for nothing
         assert!(build(&sample()).credentials.is_none());
         assert!(!render(&sample()).unwrap().contains("credentials:"));

@@ -139,6 +139,17 @@ netbirdbuddy new adsum ./adsum
 |---|---|
 | `adsum` | [adsum](https://github.com/tna76874/adsum) with PostgreSQL; login by OIDC at an external identity provider (asks issuer, client id, client secret, admins) |
 | `openwebui` | [Open WebUI](https://github.com/open-webui/open-webui) chat for the hub's users (profile `ai-frontend`): models only from the hub's AI gateway, login only at the hub's authentik; API key and OIDC client come from the hub (asks button name, role of new accounts) |
+| `ollama` | [Ollama](https://ollama.com) model server for the hub's AI gateway (profile `ai-backend`): asks the models, pulls them on start (`ollama-pull`), the hub registers them in the gateway |
+
+### ollama as a model server of the AI gateway
+
+`netbirdbuddy new ollama ./ollama` asks for the models (`--models "llama3.2:3b qwen2.5:1.5b"`
+with `init` on other projects; `--backend-kind openai` for vLLM, llama.cpp or LocalAI). The peer
+request carries `backend: {kind, models}`; `./deploy <hub> peer` adds each model to the
+gateway (`https://<fqdn>/v1`), no moderator has to enter it. Ollama has no login: only the
+gateway may reach the peer (NetBird policy), applications only reach the models through the
+gateway with their API key. Model names must be unique across the hub's model servers. GPU:
+uncomment the `deploy` block in `compose.yaml`.
 
 ### openwebui and the AI gateway
 

@@ -141,8 +141,9 @@ impl Profile {
     pub fn hub_tasks(&self, fqdn: &str, dns_domain: &str) -> Vec<String> {
         match self {
             Profile::Web | Profile::Internal => vec![],
+            // without backend: in peer.yml (then the hub enters the models itself)
             Profile::AiBackend => vec![format!(
-                "agentgateway: a moderator adds a provider with the base URL https://{fqdn} \
+                "agentgateway: a moderator adds a provider with the base URL https://{fqdn}/v1 \
                  (OpenAI-compatible endpoint of the model server) and the models"
             )],
             Profile::AiFrontend => vec![format!(
