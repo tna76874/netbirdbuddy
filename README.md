@@ -35,8 +35,8 @@ netbirdbuddy init                 # wizard: service, port, profile, hub, DNS pro
 #   -> compose.netbird.yml, .netbirdbuddy/, <name>.peer-request.yml
 # send <name>.peer-request.yml to the admin of the hub
 #   hub admin: ./deploy <hub> peer <name>.peer-request.yml  -> handover file <name>.json
-netbirdbuddy setup-key --import <name>.json   # checks it fits, stores the key (0600)
-#   (or netbirdbuddy setup-key <KEY>)
+netbirdbuddy import <name>.json   # checks it fits, stores the key and credentials (0600)
+#   (or only a key: netbirdbuddy setup-key <KEY>)
 netbirdbuddy dns check            # is the zone ready for DNS-01?
 netbirdbuddy cert                 # Let's Encrypt certificate via lego
 netbirdbuddy up                   # docker compose up -d (with the overlay)
@@ -53,7 +53,7 @@ nothing is asked. `NETBIRDBUDDY_MANAGEMENT_URL`, `NETBIRDBUDDY_DNS_DOMAIN` and
 | `web` | the users of the hub | netstack (no privileges) |
 | `internal` | peer groups the hub admin chooses | netstack |
 | `ai-backend` | only the hub's AI gateway (agentgateway) | netstack |
-| `ai-frontend` | the users; it reaches the AI gateway with an API key a moderator creates | kernel (`NET_ADMIN`, `/dev/net/tun`) |
+| `ai-frontend` | the users; it reaches the AI gateway with an API key from the hub | kernel (`NET_ADMIN`, `/dev/net/tun`) |
 
 Every peer gets its own group `svc-<name>`. `ai-frontend` peers are also in
 `agentgateway-clients`, which the hub allows towards the AI gateway. The application reaches the
@@ -107,6 +107,27 @@ lego and `netbirdbuddy up` use docker if installed, else podman.
 (`~/.config/netbirdbuddy/config.yml`); `NETBIRDBUDDY_RUNTIME=docker|podman` overrides it for one
 call.
 
+## Credentials from the hub
+
+`credentials:` in `.netbirdbuddy/peer.yml` asks the hub for secrets; `./deploy <hub> peer`
+creates them and puts them into the handover file, `netbirdbuddy import <name>.json` stores them:
+
+```yaml
+credentials:
+  ai_gateway: true                  # API key of the AI gateway (ai-frontend: always)
+  oidc:                             # OIDC client in the hub's authentik (peer-<name>)
+    name: My App
+    redirect_paths: [/oauth/callback]   # below https://<fqdn>, at most 5
+  env:                              # handover value -> .env key of the project
+    ai_gateway_api_key: APP_OPENAI_KEY
+    oidc_discovery_url: APP_OIDC_URL    # also: oidc_issuer, oidc_client_id, oidc_client_secret
+```
+
+All values also go to `.netbirdbuddy/hub.env` (0600, `AI_GATEWAY_URL`, `AI_GATEWAY_FQDN`,
+`AI_GATEWAY_API_KEY`, `OIDC_*`). Changed `credentials:`: `netbirdbuddy export`, send the request
+again. New secrets (hub: `--new-secrets`): import the new file, then `netbirdbuddy up`.
+`netbirdbuddy status` shows what is still missing.
+
 ## Templates
 
 ```sh
@@ -117,7 +138,7 @@ netbirdbuddy new adsum ./adsum
 | Template | What |
 |---|---|
 | `adsum` | [adsum](https://github.com/tna76874/adsum) with PostgreSQL; login by OIDC at an external identity provider (asks issuer, client id, client secret, admins) |
-| `openwebui` | [Open WebUI](https://github.com/open-webui/open-webui) chat for the hub's users (profile `ai-frontend`): models only from the hub's AI gateway, login only by OIDC (asks issuer, button name, client id, client secret, role of new accounts) |
+| `openwebui` | [Open WebUI](https://github.com/open-webui/open-webui) chat for the hub's users (profile `ai-frontend`): models only from the hub's AI gateway, login only at the hub's authentik; API key and OIDC client come from the hub (asks button name, role of new accounts) |
 
 ### openwebui and the AI gateway
 
@@ -126,15 +147,17 @@ lets through to its AI gateway (`./deploy <hub> peer` sets it). Inside the proje
 `ai.<NetBird domain>` resolves to the NetBird container; a small socat service forwards port
 8443 through NetBird to the gateway's 443, so Open WebUI calls
 `https://ai.<NetBird domain>:8443/v1` with a valid certificate. The gateway only takes API keys:
-a moderator creates one (`https://ai.<NetBird domain>/ui/` > Keys), you put it into `.env` as
-`OPENWEBUI_OPENAI_API_KEY` and run `docker compose up -d`. Settings come from the compose file
+the hub creates one together with the OIDC client (redirect URI
+`https://<fqdn>/oauth/oidc/callback`), `netbirdbuddy import <name>.json` writes both into `.env`
+(`OPENWEBUI_OPENAI_API_KEY`, `OPENWEBUI_OIDC_*`); `docker compose up` refuses to start without
+them. Settings come from the compose file
 on every start (`ENABLE_PERSISTENT_CONFIG=false`); the first account to log in is the admin.
 Check the path to the gateway:
 `docker compose exec openwebui-egress-1 getent hosts ai.<NetBird domain>` must show a NetBird
 address (100.x), not the container's own.
 
 Template answers can come from `NETBIRDBUDDY_<KEY>` environment variables (e.g.
-`NETBIRDBUDDY_OIDC_ISSUER`), which `--yes` needs.
+`NETBIRDBUDDY_OIDC_ISSUER` for adsum), which `--yes` needs.
 
 ## Updates
 

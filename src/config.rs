@@ -5,6 +5,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -152,7 +153,52 @@ pub struct PeerConfig {
     /// who to ask (goes into the peer request)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact: Option<String>,
+    /// what the hub creates for this peer (API key of the AI gateway, OIDC client) and
+    /// hands over in the handover file (`netbirdbuddy import`)
+    #[serde(default, skip_serializing_if = "Credentials::is_empty")]
+    pub credentials: Credentials,
 }
+
+/// Credentials the hub creates for the peer. Asked for in the peer request, delivered in
+/// the handover file, written by `netbirdbuddy import` to .netbirdbuddy/hub.env and to
+/// the .env keys in `env`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Credentials {
+    /// an API key of the hub's AI gateway (profile ai-frontend)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ai_gateway: bool,
+    /// an OIDC client in the hub's identity provider (authentik)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<OidcClient>,
+    /// .env key per value (ai_gateway_api_key, oidc_issuer, oidc_discovery_url,
+    /// oidc_client_id, oidc_client_secret)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl Credentials {
+    pub fn is_empty(&self) -> bool {
+        !self.ai_gateway && self.oidc.is_none() && self.env.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcClient {
+    /// name of the application in the identity provider
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// callback paths below https://<fqdn>, e.g. /oauth/oidc/callback
+    pub redirect_paths: Vec<String>,
+}
+
+/// the values of the handover file that `credentials.env` can name
+pub const CREDENTIAL_VALUES: &[&str] = &[
+    "ai_gateway_api_key",
+    "oidc_issuer",
+    "oidc_discovery_url",
+    "oidc_client_id",
+    "oidc_client_secret",
+];
 
 impl PeerConfig {
     pub fn fqdn(&self) -> String {
@@ -226,6 +272,35 @@ impl PeerConfig {
         }
         if self.compose_files.is_empty() {
             bail!("compose_files is empty");
+        }
+        if self.credentials.ai_gateway && self.profile != Profile::AiFrontend {
+            bail!("credentials.ai_gateway: only for profile ai-frontend");
+        }
+        if let Some(o) = &self.credentials.oidc {
+            if self.profile == Profile::AiBackend {
+                bail!(
+                    "credentials.oidc: not for profile ai-backend (only the AI gateway reaches it)"
+                );
+            }
+            if o.redirect_paths.is_empty() || o.redirect_paths.len() > 5 {
+                bail!("credentials.oidc.redirect_paths: 1 to 5 paths");
+            }
+            for p in &o.redirect_paths {
+                if !p.starts_with('/') || p.contains(char::is_whitespace) || p.contains("//") {
+                    bail!("credentials.oidc.redirect_paths: {p:?} must be a path like /oauth/callback");
+                }
+            }
+        }
+        for (k, v) in &self.credentials.env {
+            if !CREDENTIAL_VALUES.contains(&k.as_str()) {
+                bail!(
+                    "credentials.env: unknown value {k:?} (known: {})",
+                    CREDENTIAL_VALUES.join(", ")
+                );
+            }
+            if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                bail!("credentials.env.{k}: {v:?} is not an .env key");
+            }
         }
         Ok(())
     }
@@ -341,7 +416,38 @@ pub mod tests {
             egress: vec![],
             images: Images::default(),
             contact: None,
+            credentials: Credentials::default(),
         }
+    }
+
+    #[test]
+    fn credentials_checked() {
+        let mut c = sample();
+        c.credentials.ai_gateway = true;
+        assert!(c.validate().is_err(), "ai_gateway on a web peer");
+        c.credentials.ai_gateway = false;
+        c.credentials.oidc = Some(OidcClient {
+            name: None,
+            redirect_paths: vec!["/cb".into()],
+        });
+        c.validate().unwrap();
+        c.credentials.oidc = Some(OidcClient {
+            name: None,
+            redirect_paths: vec!["https://evil.org/cb".into()],
+        });
+        assert!(c.validate().is_err());
+        c.credentials.oidc = None;
+        c.credentials.env.insert("nope".into(), "X".into());
+        assert!(c.validate().is_err());
+        c.credentials.env.clear();
+        c.credentials
+            .env
+            .insert("oidc_client_id".into(), "bad key".into());
+        assert!(c.validate().is_err());
+        // empty credentials are not written to peer.yml
+        assert!(!serde_yaml::to_string(&sample())
+            .unwrap()
+            .contains("credentials"));
     }
 
     #[test]

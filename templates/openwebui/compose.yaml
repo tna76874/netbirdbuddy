@@ -1,13 +1,14 @@
 # Open WebUI (https://github.com/open-webui/open-webui), created by `netbirdbuddy new openwebui`.
 # A chat UI for the users of the hub; the models come from the hub's AI gateway (agentgateway).
 # No published ports: netbirdbuddy makes it a NetBird peer (compose.netbird.yml, profile
-# ai-frontend), reachable at https://{{FQDN}} inside NetBird. Login: OIDC at {{OIDC_ISSUER}}.
+# ai-frontend), reachable at https://{{FQDN}} inside NetBird. Login: OIDC at the hub's authentik.
 #
 # AI gateway: {{AI_GATEWAY_URL}}
 #   ai.<NetBird domain> resolves to the NetBird container of this project, which forwards
-#   through NetBird to the hub (port 8443 here, 443 there). A moderator of the hub creates the
-#   API key (https://ai.<NetBird domain>/ui/ > Keys); put it into .env as
-#   OPENWEBUI_OPENAI_API_KEY, then: docker compose up -d
+#   through NetBird to the hub (port 8443 here, 443 there).
+# The hub creates the API key of the gateway and the OIDC client (peer request, credentials:);
+# `netbirdbuddy import <name>.json` writes them into .env (OPENWEBUI_OPENAI_API_KEY,
+# OPENWEBUI_OIDC_*). New secrets from the hub: import the new file, then docker compose up -d
 #
 #   start:   docker compose up -d        (COMPOSE_FILE in .env adds the NetBird overlay)
 #   logs:    docker compose logs -f open-webui
@@ -30,7 +31,7 @@ services:
       ENABLE_OLLAMA_API: "false"
       ENABLE_OPENAI_API: "true"
       OPENAI_API_BASE_URL: {{AI_GATEWAY_URL}}
-      OPENAI_API_KEY: ${OPENWEBUI_OPENAI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENWEBUI_OPENAI_API_KEY:?netbirdbuddy import <name>.json}
       # no web search, no direct internet access for the models
       ENABLE_WEB_SEARCH: "false"
       # login only through the identity provider
@@ -39,10 +40,10 @@ services:
       ENABLE_OAUTH_SIGNUP: "true"
       OAUTH_MERGE_ACCOUNTS_BY_EMAIL: "true"
       OAUTH_PROVIDER_NAME: "{{OIDC_NAME}}"
-      OPENID_PROVIDER_URL: {{OIDC_ISSUER}}/.well-known/openid-configuration
+      OPENID_PROVIDER_URL: ${OPENWEBUI_OIDC_DISCOVERY_URL:?netbirdbuddy import <name>.json}
       OPENID_REDIRECT_URI: https://{{FQDN}}/oauth/oidc/callback
-      OAUTH_CLIENT_ID: {{OIDC_CLIENT_ID}}
-      OAUTH_CLIENT_SECRET: ${OPENWEBUI_OIDC_CLIENT_SECRET:?client secret of the identity provider}
+      OAUTH_CLIENT_ID: ${OPENWEBUI_OIDC_CLIENT_ID:?netbirdbuddy import <name>.json}
+      OAUTH_CLIENT_SECRET: ${OPENWEBUI_OIDC_CLIENT_SECRET:?netbirdbuddy import <name>.json}
       OAUTH_SCOPES: openid email profile
       # new accounts may chat right away ("pending" = an admin approves each one)
       DEFAULT_USER_ROLE: "{{DEFAULT_ROLE}}"

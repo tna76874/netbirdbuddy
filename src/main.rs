@@ -64,11 +64,17 @@ enum Cmd {
         #[arg(long)]
         stdout: bool,
     },
+    /// Take the hub's handover file <name>.json: setup key and credentials (API key of the
+    /// AI gateway, OIDC client) into .netbirdbuddy/ and .env
+    Import {
+        /// the handover file from `./deploy <hub> peer <request>`
+        file: PathBuf,
+    },
     /// Store the setup key the hub admin sent (asked for when omitted)
     SetupKey {
         /// the key itself, or the hub's handover file <name>.json
         key: Option<String>,
-        /// the hub's handover file (.state/peers/<hub>/<name>.json of `./deploy <hub> peer`)
+        /// the hub's handover file (same as `netbirdbuddy import <file>`)
         #[arg(long, value_name = "FILE", conflicts_with = "key")]
         import: Option<PathBuf>,
     },
@@ -236,31 +242,24 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Import { file } => import_handover(&dir, &file),
         Cmd::SetupKey { key, import } => {
-            let cfg = config::load(&dir)?;
             // a file given as key: take it as handover file
             let import = import.or_else(|| {
                 key.as_ref()
                     .filter(|k| k.ends_with(".json") && Path::new(k).is_file())
                     .map(PathBuf::from)
             });
-            let key = match (import, key) {
-                (Some(f), _) => handover::read(&f, &cfg)?,
-                (None, Some(k)) => k,
-                (None, None) => ui::secret("setup key from the hub admin")?,
-            };
-            let key = key.trim();
-            if key.len() < 20 || key.contains(char::is_whitespace) {
-                bail!("that does not look like a NetBird setup key");
+            if let Some(f) = import {
+                return import_handover(&dir, &f);
             }
-            let path = dir.join(STATE_DIR).join(overlay::NETBIRD_ENV);
-            envfile::set(&path, &[("NB_SETUP_KEY", key)], 0o600)?;
-            println!(
-                "setup key stored in {} (only used for the first registration)",
-                path.display()
-            );
+            config::load(&dir)?;
+            let key = match key {
+                Some(k) => k,
+                None => ui::secret("setup key from the hub admin")?,
+            };
+            store_setup_key(&dir, &key)?;
             println!("next: netbirdbuddy cert, then netbirdbuddy up");
-            let _ = cfg;
             Ok(())
         }
         Cmd::Cert { force, debug } => {
@@ -613,6 +612,7 @@ fn init(dir: &Path, a: &InitArgs, preset: Option<&templates::Template>) -> Resul
         egress,
         images: config::Images::default(),
         contact: a.contact.clone(),
+        credentials: config::Credentials::default(),
     };
     cfg.validate()?;
     config::save(dir, &cfg)?;
@@ -623,6 +623,63 @@ fn init(dir: &Path, a: &InitArgs, preset: Option<&templates::Template>) -> Resul
         );
     }
     Ok(cfg)
+}
+
+fn store_setup_key(dir: &Path, key: &str) -> Result<()> {
+    let key = key.trim();
+    if key.len() < 20 || key.contains(char::is_whitespace) {
+        bail!("that does not look like a NetBird setup key");
+    }
+    let path = dir.join(STATE_DIR).join(overlay::NETBIRD_ENV);
+    envfile::set(&path, &[("NB_SETUP_KEY", key)], 0o600)?;
+    println!(
+        "setup key stored in {} (only used for the first registration)",
+        path.display()
+    );
+    Ok(())
+}
+
+/// the hub's handover file: setup key + credentials
+fn import_handover(dir: &Path, file: &Path) -> Result<()> {
+    let cfg = config::load(dir)?;
+    let h = handover::read(file, &cfg)?;
+    store_setup_key(dir, &h.setup_key)?;
+    if let Some(c) = &h.credentials {
+        let keys = handover::store_credentials(dir, &cfg, c)?;
+        let mut got = vec![];
+        if c.ai_gateway.is_some() {
+            got.push("API key of the AI gateway");
+        }
+        if c.oidc.is_some() {
+            got.push("OIDC client");
+        }
+        if !got.is_empty() {
+            println!(
+                "credentials (generation {}): {} -> {}/{}{}",
+                c.generation.max(1),
+                got.join(", "),
+                STATE_DIR,
+                handover::HUB_ENV,
+                if keys.is_empty() {
+                    String::new()
+                } else {
+                    format!(", .env: {}", keys.join(", "))
+                }
+            );
+        }
+    }
+    let missing = handover::missing(&h, &cfg);
+    if !missing.is_empty() {
+        println!(
+            "warning: the handover file has no {} – the hub repo may be older than this \
+             netbirdbuddy; send the peer request again (netbirdbuddy export) and ask for a new file",
+            missing.join(", ")
+        );
+    }
+    println!(
+        "next: netbirdbuddy cert, then netbirdbuddy up (a running project: netbirdbuddy up again)"
+    );
+    Ok(())
 }
 
 fn finish(dir: &Path, cfg: &PeerConfig, a: &InitArgs) -> Result<()> {
@@ -650,14 +707,24 @@ fn finish(dir: &Path, cfg: &PeerConfig, a: &InitArgs) -> Result<()> {
     if cfg.profile == Profile::AiFrontend {
         if let Some(e) = cfg.egress.first() {
             println!(
-                "  the application reaches the AI gateway at https://{}:{}/v1 (API key from a moderator)",
+                "  the application reaches the AI gateway at https://{}:{}/v1 (API key from the hub)",
                 e.fqdn, e.listen
             );
         }
     }
+    if let Some(c) = export::credentials_request(cfg) {
+        let mut asks = vec![];
+        if c.ai_gateway {
+            asks.push("an API key of the AI gateway".to_string());
+        }
+        if let Some(o) = &c.oidc {
+            asks.push(format!("an OIDC client ({})", o.redirect_uris.join(", ")));
+        }
+        println!("  the request asks the hub for {}", asks.join(" and "));
+    }
     println!("\nnext:");
     println!(
-        "  1. send {} to the hub admin; with the file you get back: netbirdbuddy setup-key --import <name>.json",
+        "  1. send {} to the hub admin; with the file you get back: netbirdbuddy import <name>.json",
         req.display()
     );
     println!("  2. netbirdbuddy dns check && netbirdbuddy cert");
@@ -714,6 +781,27 @@ fn new_from_template(dir: &Path, name: &str, a: &InitArgs) -> Result<()> {
         }
     };
     std::fs::remove_file(&probe)?;
+    let mut cfg = cfg;
+    if let Some(tc) = &t.credentials {
+        cfg.credentials = config::Credentials {
+            ai_gateway: tc.ai_gateway,
+            oidc: tc.oidc_redirect.map(|p| config::OidcClient {
+                name: Some(
+                    tc.oidc_name_from
+                        .and_then(|k| vars.get(k).cloned())
+                        .or_else(|| tc.oidc_name.map(String::from))
+                        .unwrap_or_else(|| t.name.to_string()),
+                ),
+                redirect_paths: vec![p.to_string()],
+            }),
+            env: tc
+                .env
+                .iter()
+                .map(|(v, e)| (v.to_string(), e.to_string()))
+                .collect(),
+        };
+        config::save(dir, &cfg)?;
+    }
     vars.insert("FQDN".into(), cfg.fqdn());
     vars.insert("DNS_DOMAIN".into(), cfg.hub.dns_domain.clone());
     if let Some(e) = cfg.egress.first() {
@@ -837,11 +925,40 @@ fn status(dir: &Path) -> Result<()> {
     println!(
         "setup key  {}",
         if key.is_empty() {
-            "MISSING (netbirdbuddy setup-key)"
+            "MISSING (netbirdbuddy import <name>.json)"
         } else {
             "set"
         }
     );
+    if let Some(c) = export::credentials_request(&cfg) {
+        let hub = dir.join(STATE_DIR).join(handover::HUB_ENV);
+        let have = |k: &str| envfile::get(&hub, k).is_some_and(|v| !v.is_empty());
+        let mut parts = vec![];
+        if c.ai_gateway {
+            parts.push(if have("AI_GATEWAY_API_KEY") {
+                "AI gateway key set"
+            } else {
+                "AI gateway key MISSING"
+            });
+        }
+        if c.oidc.is_some() {
+            parts.push(if have("OIDC_CLIENT_SECRET") {
+                "OIDC client set"
+            } else {
+                "OIDC client MISSING"
+            });
+        }
+        let missing = parts.iter().any(|p| p.ends_with("MISSING"));
+        println!(
+            "credentials {}{}",
+            parts.join(", "),
+            if missing {
+                " (netbirdbuddy import <name>.json)"
+            } else {
+                ""
+            }
+        );
+    }
     let (crt, _) = cert::cert_files(dir, &cfg);
     match std::fs::metadata(&crt).and_then(|m| m.modified()) {
         Ok(t) => {

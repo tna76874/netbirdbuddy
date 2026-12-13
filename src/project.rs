@@ -97,7 +97,7 @@ pub fn apply(dir: &Path, cfg: &PeerConfig) -> Result<Vec<String>> {
         .unwrap_or_default()
         .is_empty()
     {
-        notes.push("no setup key yet: send the peer request (netbirdbuddy export), then netbirdbuddy setup-key --import <name>.json (or <KEY>)".into());
+        notes.push("no setup key yet: send the peer request (netbirdbuddy export), then netbirdbuddy import <name>.json (or netbirdbuddy setup-key <KEY>)".into());
     }
     let acme_env = state.join(ACME_ENV);
     if cfg.acme.provider != "manual" && !acme_env.exists() {

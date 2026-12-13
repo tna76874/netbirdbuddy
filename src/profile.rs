@@ -22,7 +22,7 @@ pub enum Profile {
     /// a model server (Ollama, vLLM, ...): only the hub's AI gateway may reach it
     AiBackend,
     /// a chat UI (Open WebUI, ...): users reach it, it reaches the AI gateway with an
-    /// API key that a moderator creates
+    /// API key that the hub creates (handover file)
     AiFrontend,
     /// reached only by the peer groups listed by the hub admin
     Internal,
@@ -86,7 +86,7 @@ impl Profile {
             Profile::Web => "web application for the users of the hub",
             Profile::AiBackend => "AI model server, only the hub's AI gateway reaches it",
             Profile::AiFrontend => {
-                "AI chat UI: users reach it, it reaches the AI gateway with an API key"
+                "AI chat UI: users reach it, it reaches the AI gateway with an API key from the hub"
             }
             Profile::Internal => "only peer groups chosen by the hub admin reach it",
         }
@@ -145,15 +145,10 @@ impl Profile {
                 "agentgateway: a moderator adds a provider with the base URL https://{fqdn} \
                  (OpenAI-compatible endpoint of the model server) and the models"
             )],
-            Profile::AiFrontend => vec![
-                format!(
-                    "agentgateway: a moderator creates an API key for this application \
-                     (https://{AGENTGATEWAY_HOSTNAME}.{dns_domain}/ui/ > Keys) and sends it to the contact"
-                ),
-                format!(
-                    "the peer is in {AGENTGATEWAY_CLIENT_GROUP}: the hub's policy towards the AI gateway covers it"
-                ),
-            ],
+            Profile::AiFrontend => vec![format!(
+                "the peer is in {AGENTGATEWAY_CLIENT_GROUP}: the hub's policy towards the AI gateway \
+                 (https://{AGENTGATEWAY_HOSTNAME}.{dns_domain}) covers it (the key for the gateway comes in the handover file)"
+            )],
         }
     }
 }

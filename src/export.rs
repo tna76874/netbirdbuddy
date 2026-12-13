@@ -30,6 +30,41 @@ pub struct PeerRequest {
     pub hub_tasks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact: Option<String>,
+    /// what the hub creates for the peer and sends back in the handover file
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<CredentialsRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialsRequest {
+    /// an API key of the hub's AI gateway
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ai_gateway: bool,
+    /// an OIDC client in the hub's identity provider
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<OidcRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// full URLs, all below https://<fqdn>/
+    pub redirect_uris: Vec<String>,
+}
+
+pub fn credentials_request(cfg: &PeerConfig) -> Option<CredentialsRequest> {
+    let c = &cfg.credentials;
+    let ai_gateway = c.ai_gateway || cfg.profile == Profile::AiFrontend;
+    let oidc = c.oidc.as_ref().map(|o| OidcRequest {
+        name: o.name.clone(),
+        redirect_uris: o
+            .redirect_paths
+            .iter()
+            .map(|p| format!("https://{}{p}", cfg.fqdn()))
+            .collect(),
+    });
+    (ai_gateway || oidc.is_some()).then_some(CredentialsRequest { ai_gateway, oidc })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +171,7 @@ pub fn build(cfg: &PeerConfig) -> PeerRequest {
             t
         },
         contact: cfg.contact.clone(),
+        credentials: credentials_request(cfg),
     }
 }
 
@@ -143,9 +179,9 @@ pub fn render(cfg: &PeerConfig) -> anyhow::Result<String> {
     let req = build(cfg);
     Ok(format!(
         "# NetBird peer request for {} – send this file to the admin of the hub.\n\
-         # It contains no secrets. The admin creates the groups, policies and a setup key\n\
-         # and sends the key back. Hub admin (aeg-authentik-adsum): ./deploy <hub> peer <this file>\n\
-         # Peer: netbirdbuddy setup-key --import <name>.json  (or: netbirdbuddy setup-key <KEY>)\n{}",
+         # It contains no secrets. The admin creates the groups, policies, a setup key and the\n\
+         # credentials asked for below, and sends back the handover file <name>.json.\n\
+         # Hub admin: ./deploy <hub> peer <this file>    Peer: netbirdbuddy import <name>.json\n{}",
         req.peer.fqdn,
         serde_yaml::to_string(&req)?
     ))
@@ -197,6 +233,20 @@ mod tests {
             .setup_key
             .auto_groups
             .contains(&AGENTGATEWAY_CLIENT_GROUP.to_string()));
-        assert!(r.hub_tasks.iter().any(|t| t.contains("API key")));
+        // the key comes from the hub now: asked for in the request, no hand work
+        assert!(r.credentials.as_ref().unwrap().ai_gateway);
+        assert!(!r.hub_tasks.iter().any(|t| t.contains("API key")));
+        c.credentials.oidc = Some(crate::config::OidcClient {
+            name: Some("Open WebUI".into()),
+            redirect_paths: vec!["/oauth/oidc/callback".into()],
+        });
+        let r = build(&c);
+        assert_eq!(
+            r.credentials.unwrap().oidc.unwrap().redirect_uris,
+            vec!["https://wiki.nb.example.org/oauth/oidc/callback"]
+        );
+        // a web peer without credentials asks for nothing
+        assert!(build(&sample()).credentials.is_none());
+        assert!(!render(&sample()).unwrap().contains("credentials:"));
     }
 }
