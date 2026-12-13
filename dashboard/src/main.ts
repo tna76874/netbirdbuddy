@@ -1,3 +1,4 @@
+import { encode as encodeQr } from "uqr";
 import "./style.css";
 import { api, type AccessPage, type AccessQuery, type LogEntry, type Security, type Gate, type Job, type Peer, type PeerAction, type Repo, type Session } from "./api";
 import { clear, dialog, h, toast } from "./dom";
@@ -280,6 +281,30 @@ function copyText(text: string, field?: HTMLInputElement): void {
 }
 
 /** a link to hand on: what it is, the whole link in one field (click selects it), Copy */
+/** a QR code of the text as SVG (built with DOM calls, no markup strings); black on white
+ * with the standard quiet zone, so phone cameras read it in dark mode too */
+function qrCode(text: string, label: string): SVGSVGElement {
+  const qr = encodeQr(text, { ecc: "M", border: 4 });
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${qr.size} ${qr.size}`);
+  svg.setAttribute("class", "qr");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", label);
+  svg.setAttribute("shape-rendering", "crispEdges");
+  const bg = document.createElementNS(ns, "rect");
+  bg.setAttribute("width", "100%");
+  bg.setAttribute("height", "100%");
+  bg.setAttribute("fill", "#fff");
+  let d = "";
+  qr.data.forEach((row, y) => row.forEach((dark, x) => { if (dark) d += `M${x} ${y}h1v1h-1z`; }));
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", d);
+  path.setAttribute("fill", "#000");
+  svg.append(bg, path);
+  return svg;
+}
+
 function linkBox(note: string, url: string): HTMLElement {
   const field = h("input", { type: "text", readonly: true, value: url, class: "mono", "aria-label": note });
   field.addEventListener("focus", () => field.select());
@@ -288,8 +313,22 @@ function linkBox(note: string, url: string): HTMLElement {
     "div",
     { class: "linkbox" },
     h("p", {}, h("strong", {}, note)),
-    h("div", { class: "linkrow" }, field, button("Copy", () => copyText(url, field), { kind: "primary" })),
-    h("p", { class: "hint" }, "Send it to the person (e-mail, chat). It works only inside NetBird."),
+    h(
+      "div",
+      { class: "linkqr" },
+      h(
+        "div",
+        { class: "linkmain" },
+        h("div", { class: "linkrow" }, field, button("Copy", () => copyText(url, field), { kind: "primary" })),
+        h(
+          "p",
+          { class: "hint" },
+          "Send it to the person (e-mail, chat), or let them scan the code with the camera of the device " +
+            "that should log in. It works only inside NetBird.",
+        ),
+      ),
+      qrCode(url, `QR code: ${note}`),
+    ),
   );
 }
 
