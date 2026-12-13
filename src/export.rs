@@ -36,6 +36,15 @@ pub struct PeerRequest {
     /// model server: the models the hub's AI gateway offers from it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<crate::config::Backend>,
+    /// profile backup: peers that may store backups here, by name
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupRequest {
+    #[serde(default)]
+    pub clients: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +189,9 @@ pub fn build(cfg: &PeerConfig) -> PeerRequest {
         contact: cfg.contact.clone(),
         credentials: credentials_request(cfg),
         backend: cfg.backend.clone(),
+        backup: (cfg.profile == Profile::Backup).then(|| BackupRequest {
+            clients: cfg.backup_clients.clone(),
+        }),
     }
 }
 

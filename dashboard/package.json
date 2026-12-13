@@ -1,0 +1,16 @@
+{
+  "name": "netbirdbuddy-dashboard",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Local dashboard of netbirdbuddy; built into the binary (dist/ is committed, make dashboard)",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "vite": "8.4.2"
+  }
+}

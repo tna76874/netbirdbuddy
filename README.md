@@ -54,11 +54,16 @@ nothing is asked. `NETBIRDBUDDY_MANAGEMENT_URL`, `NETBIRDBUDDY_DNS_DOMAIN` and
 | `internal` | peer groups the hub admin chooses | netstack |
 | `ai-backend` | only the hub's AI gateway (agentgateway) | netstack |
 | `ai-frontend` | the users; it reaches the AI gateway with an API key from the hub | kernel (`NET_ADMIN`, `/dev/net/tun`) |
+| `backup` | only backup clients: the NetBird group `backup-clients`, single peers by name | netstack |
 
 Every peer gets its own group `svc-<name>`. `ai-frontend` peers are also in
 `agentgateway-clients`, which the hub allows towards the AI gateway. The application reaches the
 gateway at `https://ai.<netbird-domain>:8443/v1` (a socat forwarder in the overlay; the alias
 resolves to it inside the project).
+
+`backup` peers are also in `backup-servers`. Peers named in `.netbirdbuddy/peer.yml`
+(`backup_clients: [app, …]`) go into the request; the hub admin adds more with
+`scripts/peer-import … --backup-client <peer>`, a host joins the group `backup-clients`.
 
 ## Files
 
@@ -140,6 +145,7 @@ netbirdbuddy new adsum ./adsum
 | `adsum` | [adsum](https://github.com/tna76874/adsum) with PostgreSQL; login by OIDC at an external identity provider (asks issuer, client id, client secret, admins) |
 | `openwebui` | [Open WebUI](https://github.com/open-webui/open-webui) chat for the hub's users (profile `ai-frontend`): models only from the hub's AI gateway, login only at the hub's authentik; API key and OIDC client come from the hub (asks button name, role of new accounts) |
 | `ollama` | [Ollama](https://ollama.com) model server for the hub's AI gateway (profile `ai-backend`): asks the models, pulls them on start (`ollama-pull`), the hub registers them in the gateway |
+| `restic-rest` | [restic REST server](https://github.com/restic/rest-server) (profile `backup`): one private repository per client (`create_user`), append-only by default, so a client cannot delete its own history |
 
 ### ollama as a model server of the AI gateway
 
@@ -170,6 +176,118 @@ address (100.x), not the container's own.
 Template answers can come from `NETBIRDBUDDY_<KEY>` environment variables (e.g.
 `NETBIRDBUDDY_OIDC_ISSUER` for adsum), which `--yes` needs.
 
+## Security of the proxy
+
+Every peer's Traefik has its own protection, set per project in `.netbirdbuddy/peer.yml`
+(`security:`) or with the command (each change is checked before it is written):
+
+```sh
+netbirdbuddy security                          # show
+netbirdbuddy security set ip-allow 100.64.0.0/10,192.168.1.0/24   # or off
+netbirdbuddy security set rate-limit 50/100    # per second / burst, or off
+netbirdbuddy security set in-flight 20         # parallel requests per client, or off
+netbirdbuddy security set max-body 50          # MB, or off
+netbirdbuddy security set headers on           # HSTS, nosniff, frame and referrer policy
+netbirdbuddy security set tls-min 1.3          # 1.2 (default) or 1.3
+netbirdbuddy security user add anna            # extra login (basic auth, bcrypt)
+netbirdbuddy security reset                    # defaults: rate limit 100/s, headers, TLS 1.2
+netbirdbuddy apply                             # write the route; Traefik reloads it
+```
+
+TLS is strict about names: a request whose name has no certificate is refused, there is no
+fallback certificate.
+
+## Staying connected
+
+The overlay has three services per peer besides the proxy:
+
+| Service | What |
+|---|---|
+| `<name>-ns` | owns the network namespace (a pause container). NetBird, proxy and egress join it, so a restart of NetBird does not leave them in a dead namespace |
+| `nb-<name>` | the NetBird client, with a health check (`netbird status --check ready`) |
+| `<name>-watch` | watchdog in the NetBird image: when the hub is back after an outage, it reconnects at once (`netbird down`/`up`) instead of waiting for NetBird's back-off; after 90 s without success it restarts the client |
+
+Settings in `.netbirdbuddy/peer.yml` (`watch: {enabled, interval_s, reconnect_after_s,
+restart_after_s}`). Measured against a test hub: after a 2-minute outage the peers talk again
+about one minute after the hub is back (without the watch: several minutes).
+
+## All peers of this machine
+
+`init`, `new`, `up` and `apply` note the project in `~/.config/netbirdbuddy/registry.yml`.
+
+```sh
+netbirdbuddy ls                       # every peer: state, address, connection
+netbirdbuddy ctl status app           # start, stop, restart, reconnect, status, logs
+netbirdbuddy ctl restart --all
+netbirdbuddy register / unregister <name>
+```
+
+## Dashboard
+
+```sh
+netbirdbuddy dashboard                # http://127.0.0.1:7979
+```
+
+A small page for all registered peers: state, start, stop, restart, reconnect, logs, back up,
+snapshots and restore (restore asks for the peer's name). It listens only on 127.0.0.1. To
+reach it from elsewhere, in `~/.config/netbirdbuddy/config.yml`:
+
+```yaml
+dashboard:
+  bind: 0.0.0.0:7979
+  allow_remote: true                 # then a token is needed: ~/.config/netbirdbuddy/dashboard.token,
+                                     # log in once with http://<host>:7979/login?token=<token>
+  allowed_networks: [100.64.0.0/10]  # e.g. only from NetBird
+  public_host: box.nb.example.org:7979   # the name in the address bar
+```
+
+Other protection: the Host header is checked (DNS rebinding), every change needs the session's
+CSRF token, the page loads no script from elsewhere (CSP).
+
+As a service started at boot:
+
+```sh
+netbirdbuddy service install          # user service (linger on)
+sudo netbirdbuddy service install --system   # a device that only runs these peers:
+                                             # system service, runs as you, after docker
+netbirdbuddy service status | uninstall [--system]
+```
+
+The peers need no service: compose restarts them (`restart: unless-stopped`).
+
+## Backups
+
+restic, run in a container (`restic/restic`). The default is a local repository
+(`~/.local/share/netbirdbuddy/restic`, password in `~/.config/netbirdbuddy/restic/local.pass`,
+created on first use: keep a copy of it elsewhere).
+
+```sh
+netbirdbuddy backup run app           # stops the project's services (NetBird stays up), backs up
+                                      # project directory + named volumes, starts them again
+netbirdbuddy backup run --all --live  # without stopping
+netbirdbuddy backup snapshots app [--repo nas]
+netbirdbuddy backup restore app [--snapshot <id>] [--repo nas]   # replaces the data, asks first
+netbirdbuddy backup forget [--repo nas] [--prune]   # keep 7 daily, 4 weekly, 6 monthly
+```
+
+More repositories, as many as needed (any restic URL):
+
+```sh
+netbirdbuddy backup repo add nas rest:https://backup.nb.example.org/app/ \
+  --env-file ~/nas.env \
+  --via app \
+  --cacert ~/nas-ca.pem \
+  --default
+netbirdbuddy backup repo init nas
+netbirdbuddy backup repo list
+```
+
+`--env-file`: RESTIC_REST_USERNAME/PASSWORD, AWS_* and so on. `--via app`: restic runs in the
+network of the registered kernel peer `app` and so reaches a repository inside NetBird (a backup
+peer of the hub, e.g. the template `restic-rest`). `--cacert`: a server with its own CA.
+`--default`: a plain `backup run` also writes there (the local repository stays a target).
+Backups include the peer's NetBird state (its key): restic encrypts every repository.
+
 ## Updates
 
 netbirdbuddy checks for a new release once a day and says so.
@@ -182,11 +300,17 @@ atomically). `NETBIRDBUDDY_AUTO_UPDATE=1` installs updates right away,
 Only docker or podman is needed on the host:
 
 ```sh
-make test     # fmt, clippy, unit tests
-make build    # static binary for this machine -> dist/netbirdbuddy
-make dist     # every release target + SHA256SUMS -> dist/
+make dashboard   # the dashboard page (Vite + TypeScript, dashboard/) in a Node container
+make test        # fmt, clippy, unit tests
+make build       # static binary for this machine -> dist/netbirdbuddy
+make dist        # every release target + SHA256SUMS -> dist/
 CONTAINER=podman make build
 ```
+
+The page is embedded into the binary: `test`, `build` and `dist` build it first. A plain
+`cargo build` needs `make dashboard` once. While working on the page:
+`make dashboard-dev` (Vite on http://127.0.0.1:5173, the API from a running
+`netbirdbuddy dashboard`).
 
 ## Releases
 
@@ -207,9 +331,12 @@ The pushed tag `vX.Y.Z` makes `.github/workflows/release.yml` build and publish 
 
 ## Status
 
-Early. Tested by unit tests and dry runs of the generated files. Not yet tested end to end against
-a real hub: the NetBird netstack forwarding, the kernel-mode egress of `ai-frontend` and lego with
-a real DNS provider.
+Early. Unit tests, plus end to end against the integration test hub of
+[aeg-authentik-adsum](../aeg-authentik-adsum) (podman, docker compose v5): peer request, hub
+import, kernel and netstack peers, backup ACLs, the watch after a hub outage, a NetBird restart,
+backup and restore locally and over NetBird to `restic-rest` (append-only), the dashboard and the
+system service. Not yet tested: lego with a real DNS provider, docker (instead of podman) as the
+runtime.
 
 ## License
 

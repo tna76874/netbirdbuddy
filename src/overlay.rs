@@ -2,7 +2,13 @@
 //! the peer configuration. The user's compose file stays as it is; docker compose merges
 //! the overlay (COMPOSE_FILE in .env, or `-f compose.yaml -f compose.netbird.yml`).
 //!
-//!   nb-<name>      NetBird client, owns the network namespace, joins the project networks
+//!   <name>-ns      owns the network namespace (pause image, never restarts), joins the project
+//!                  networks; everything below lives in it. So a restart of NetBird never leaves
+//!                  the proxy in a dead namespace (docker binds a joined container to the
+//!                  namespace it found at its start)
+//!   nb-<name>      NetBird client; its daemon socket lies in the state volume
+//!   <name>-watch   reconnects NetBird after an outage of the hub (watch.sh, NetBird image,
+//!                  shares the state volume and the pid namespace of nb-<name>)
 //!   <name>-proxy   Traefik :443 in that namespace, Host(<fqdn>) -> http://<service>:<port>
 //!                  over the project network. The certificate is a file: `netbirdbuddy cert`
 //!                  gets it with DNS-01 in a separate lego container (docker or podman), so
@@ -24,6 +30,11 @@ pub const ACME_ENV: &str = "acme.env";
 /// where the proxy sees lego's directory
 pub const CERT_MOUNT: &str = "/certs";
 pub const TRAEFIK_DIR: &str = "traefik";
+/// the watch script below the state dir, mounted into <name>-watch
+pub const WATCH_SCRIPT: &str = "watch.sh";
+pub const WATCH_SH: &str = include_str!("assets/watch.sh");
+/// NetBird's daemon socket in its state volume (shared with <name>-watch)
+pub const NB_SOCKET: &str = "unix:///var/lib/netbird/netbird.sock";
 
 fn s(v: &str) -> Value {
     Value::String(v.to_string())
@@ -70,12 +81,19 @@ pub fn target_networks(cfg: &PeerConfig, project: &Project) -> Result<Vec<String
 
 pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
     let nets = target_networks(cfg, project)?;
-    for name in [cfg.nb_service(), cfg.proxy_service()] {
+    for name in [
+        cfg.nb_service(),
+        cfg.proxy_service(),
+        cfg.ns_service(),
+        cfg.watch_service(),
+    ] {
         if project.has_service(&name) {
             bail!("the compose project already has a service {name:?}: choose another name");
         }
     }
     let nb = cfg.nb_service();
+    let ns = cfg.ns_service();
+    let in_ns = format!("service:{ns}");
     let state_vol = format!("{}-netbird", cfg.name);
 
     // --- NetBird client --------------------------------------------------------------
@@ -83,6 +101,7 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
         ("NB_MANAGEMENT_URL", s(&cfg.hub.management_url)),
         ("NB_HOSTNAME", s(&cfg.hostname)),
         ("NB_LOG_FILE", s("console")),
+        ("NB_DAEMON_ADDR", s(NB_SOCKET)),
     ];
     let image = match cfg.mode {
         ClientMode::Netstack => {
@@ -106,21 +125,56 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
         };
         net_map.insert(s(n), v);
     }
-    let mut nb_svc = vec![
-        ("image", s(&image)),
-        // never the peer's host name: the proxy shares this container's network and its
+    let ns_svc = map(vec![
+        ("image", s(&cfg.images.pause)),
+        // never the peer's host name: all containers here share this namespace and its
         // /etc/hosts, and the host name usually equals the app's service name (adsum, wiki):
         // `adsum` would then resolve to this container and the proxy answer 502 Bad Gateway.
         // NetBird takes its name from NB_HOSTNAME.
         ("hostname", s(&nb)),
         ("restart", s("unless-stopped")),
+        // the image's user 65535 is not mapped where a rootless user has fewer than 65536
+        // sub-uids ("setgroups: Invalid argument"); it only sleeps: root without any capability
+        ("user", s("0:0")),
+        ("cap_drop", seq(["ALL".into()])),
+        ("read_only", Value::Bool(true)),
+        ("security_opt", seq(["no-new-privileges:true".into()])),
+        ("networks", Value::Mapping(net_map)),
+    ]);
+    let mut nb_svc = vec![
+        ("image", s(&image)),
+        ("network_mode", s(&in_ns)),
+        ("depends_on", seq([ns.clone()])),
+        ("restart", s("unless-stopped")),
         ("env_file", seq([format!("{STATE_DIR}/{NETBIRD_ENV}")])),
         ("environment", map(env)),
         ("volumes", seq([format!("{state_vol}:/var/lib/netbird")])),
-        ("networks", Value::Mapping(net_map)),
+        (
+            "healthcheck",
+            map(vec![
+                (
+                    "test",
+                    seq([
+                        "CMD".into(),
+                        "netbird".into(),
+                        "status".into(),
+                        "--check".into(),
+                        "ready".into(),
+                    ]),
+                ),
+                ("interval", s("30s")),
+                ("timeout", s("10s")),
+                ("start_period", s("60s")),
+                ("retries", Value::Number(3.into())),
+            ]),
+        ),
     ];
     if cfg.mode == ClientMode::Kernel {
-        nb_svc.push(("cap_add", seq(["NET_ADMIN".into(), "SYS_RESOURCE".into()])));
+        // NET_RAW: docker grants it by default, podman not (raw socket of the WireGuard interface)
+        nb_svc.push((
+            "cap_add",
+            seq(["NET_ADMIN".into(), "NET_RAW".into(), "SYS_RESOURCE".into()]),
+        ));
         nb_svc.push(("devices", seq(["/dev/net/tun:/dev/net/tun".into()])));
     }
 
@@ -133,7 +187,7 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
     ];
     let proxy_svc = map(vec![
         ("image", s(&cfg.images.traefik)),
-        ("network_mode", s(&format!("service:{nb}"))),
+        ("network_mode", s(&in_ns)),
         ("restart", s("unless-stopped")),
         ("depends_on", seq([nb.clone()])),
         ("command", seq(cmd)),
@@ -147,8 +201,45 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
     ]);
 
     let mut services = Mapping::new();
+    services.insert(s(&ns), ns_svc);
     services.insert(s(&nb), map(nb_svc));
     services.insert(s(&cfg.proxy_service()), proxy_svc);
+    if cfg.watch.enabled {
+        let w = &cfg.watch;
+        services.insert(
+            s(&cfg.watch_service()),
+            map(vec![
+                ("image", s(&image)),
+                ("network_mode", s(&in_ns)),
+                // kill -TERM 1 ends NetBird (compose restarts it); with NetBird the watch ends
+                // too and restarts in its new pid namespace
+                ("pid", s(&format!("service:{nb}"))),
+                ("restart", s("unless-stopped")),
+                ("depends_on", seq([nb.clone()])),
+                (
+                    "entrypoint",
+                    seq(["/bin/sh".into(), "/watch/watch.sh".into()]),
+                ),
+                (
+                    "environment",
+                    map(vec![
+                        ("NB_DAEMON_ADDR", s(NB_SOCKET)),
+                        ("WATCH_HUB", s(&cfg.hub.management_url)),
+                        ("WATCH_INTERVAL", s(&w.interval_s.to_string())),
+                        ("WATCH_RECONNECT_AFTER", s(&w.reconnect_after_s.to_string())),
+                        ("WATCH_RESTART_AFTER", s(&w.restart_after_s.to_string())),
+                    ]),
+                ),
+                (
+                    "volumes",
+                    seq([
+                        format!("{state_vol}:/var/lib/netbird"),
+                        format!("./{STATE_DIR}/{WATCH_SCRIPT}:/watch/watch.sh:ro"),
+                    ]),
+                ),
+            ]),
+        );
+    }
 
     // --- egress (kernel mode) -------------------------------------------------------------
     for (i, e) in cfg.egress.iter().enumerate() {
@@ -160,7 +251,7 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
             s(&name),
             map(vec![
                 ("image", s(&cfg.images.socat)),
-                ("network_mode", s(&format!("service:{nb}"))),
+                ("network_mode", s(&in_ns)),
                 ("restart", s("unless-stopped")),
                 ("depends_on", seq([nb.clone()])),
                 (
@@ -303,17 +394,34 @@ networks:
         assert!(out.contains("NB_USE_NETSTACK_MODE"));
         assert!(!out.contains("NET_ADMIN"));
         assert!(out.contains("ports: !reset []"), "{out}");
-        assert!(out.contains("network_mode: service:nb-wiki"));
-        // joins the network of the service
+        assert!(out.contains("network_mode: service:wiki-ns"));
+        // the namespace container joins the network of the service
         let doc: Value = serde_yaml::from_str(&out).unwrap();
-        let nets = &doc["services"]["nb-wiki"]["networks"];
+        let nets = &doc["services"]["wiki-ns"]["networks"];
         assert!(nets.get("front").is_some(), "{out}");
-        // the proxy shares this container's /etc/hosts: its host name must not be the app's
+        assert!(doc["services"]["nb-wiki"].get("networks").is_none());
+        // all share the namespace's /etc/hosts: its host name must not be the app's
         // service name, or http://wiki:… points back at itself (502)
         assert_eq!(
-            doc["services"]["nb-wiki"]["hostname"].as_str(),
+            doc["services"]["wiki-ns"]["hostname"].as_str(),
             Some("nb-wiki")
         );
+        // watch: in the namespace and the pid namespace of NetBird, the daemon socket shared
+        let w = &doc["services"]["wiki-watch"];
+        assert_eq!(w["pid"].as_str(), Some("service:nb-wiki"));
+        assert_eq!(w["network_mode"].as_str(), Some("service:wiki-ns"));
+        assert_eq!(
+            w["environment"]["NB_DAEMON_ADDR"],
+            doc["services"]["nb-wiki"]["environment"]["NB_DAEMON_ADDR"]
+        );
+        assert_eq!(
+            w["environment"]["WATCH_HUB"].as_str(),
+            Some("https://netbird.example.org")
+        );
+        let mut off = sample();
+        off.watch.enabled = false;
+        let o: Value = serde_yaml::from_str(&render(&off, &p).unwrap()).unwrap();
+        assert!(o["services"].get("wiki-watch").is_none());
         assert_eq!(
             doc["services"]["nb-wiki"]["environment"]["NB_HOSTNAME"].as_str(),
             Some("wiki")
@@ -339,6 +447,10 @@ networks:
         assert!(out.contains("TCP-LISTEN:8443,fork,reuseaddr"));
         assert!(out.contains("TCP:ai.nb.example.org:443"));
         assert!(out.contains("- ai.nb.example.org"), "alias: {out}");
+        let doc: Value = serde_yaml::from_str(&out).unwrap();
+        // capabilities on NetBird, the namespace is the pause container's
+        assert!(doc["services"]["nb-wiki"]["cap_add"].is_sequence());
+        assert!(doc["services"]["wiki-ns"]["networks"]["front"]["aliases"].is_sequence());
     }
 
     #[test]

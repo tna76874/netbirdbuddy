@@ -29,6 +29,7 @@ self-replace = "1"
 time = { version = "0.3", features = ["formatting", "macros"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 bcrypt = "0.17"
+tiny_http = "0.12"
 
 [dev-dependencies]
 tempfile = "3"

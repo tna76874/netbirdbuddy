@@ -1,5 +1,6 @@
 # Build netbirdbuddy entirely in containers: nothing but docker (or podman) on the host.
 #
+#   make dashboard   the dashboard page (Vite, dashboard/) -> dashboard/dist, embedded by cargo
 #   make test        cargo fmt --check, clippy, unit tests
 #   make build       static Linux binary for this machine  -> dist/
 #   make dist        every release target + SHA256SUMS     -> dist/
@@ -18,6 +19,8 @@
 CONTAINER ?= docker
 # cargo-zigbuild: Rust + zig, cross-compiles to Linux (musl), Windows and macOS
 IMAGE     ?= ghcr.io/rust-cross/cargo-zigbuild:0.24.1
+# Node for the dashboard page (npm ci from dashboard/package-lock.json, then vite build)
+NODE_IMAGE ?= docker.io/library/node:26.15.0-alpine3.25
 OWNER     := $(shell id -u):$(shell id -g)
 
 LINUX_TARGETS   := x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
@@ -46,24 +49,42 @@ DOCKER_RUN = $(CONTAINER) run --rm \
 CHOWN := $(if $(filter podman,$(CONTAINER)),true,chown -R $(OWNER) /src/target)
 RUN = $(DOCKER_RUN) sh -ec 'trap "$(CHOWN) 2>/dev/null || true" EXIT; '"$$CMD"
 
-.PHONY: all test build dist shell clean clean-cache version release push
+.PHONY: all dashboard dashboard-dev test build dist shell clean clean-cache version release push
 all: test build
+
+# the page is built in a container and embedded into the binary (include_bytes!): every
+# cargo target below needs it; node_modules stays in a named volume, not in the tree
+NODE_CHOWN := $(if $(filter podman,$(CONTAINER)),true,chown -R $(OWNER) /src/dashboard/dist)
+dashboard:
+	$(CONTAINER) run --rm -v $(CURDIR):/src$(Z) -w /src/dashboard \
+		-v netbirdbuddy-node-modules:/src/dashboard/node_modules \
+		-v netbirdbuddy-npm:/root/.npm \
+		$(NODE_IMAGE) sh -ec 'trap "$(NODE_CHOWN) 2>/dev/null || true" EXIT; \
+			npm ci --no-fund --no-audit; npm run build'
+
+# development: Vite with hot reload on http://127.0.0.1:5173, API from a running
+# `netbirdbuddy dashboard` (127.0.0.1:7979)
+dashboard-dev:
+	$(CONTAINER) run --rm -it --network host -v $(CURDIR):/src$(Z) -w /src/dashboard \
+		-v netbirdbuddy-node-modules:/src/dashboard/node_modules \
+		-v netbirdbuddy-npm:/root/.npm \
+		$(NODE_IMAGE) sh -ec 'npm ci --no-fund --no-audit; npm run dev -- --host 127.0.0.1'
 
 test: export CMD = rustup component add rustfmt clippy >/dev/null; \
 	cargo fmt --check; cargo clippy --all-targets -- -D warnings; cargo test
-test:
+test: dashboard
 	$(RUN)
 
 build: export CMD = rustup target add $(HOST_TARGET) >/dev/null; \
 	cargo zigbuild --release --locked --target $(HOST_TARGET)
-build:
+build: dashboard
 	$(RUN)
 	mkdir -p dist && cp target/$(HOST_TARGET)/release/netbirdbuddy dist/netbirdbuddy
 	@echo "dist/netbirdbuddy ($(HOST_TARGET))"
 
 dist: export CMD = rustup target add $(TARGETS) >/dev/null; \
 	for t in $(TARGETS); do cargo zigbuild --release --locked --target $$t; done
-dist:
+dist: dashboard
 	$(RUN)
 	rm -rf dist && mkdir -p dist
 	@for t in $(TARGETS); do \
@@ -77,10 +98,10 @@ shell:
 		-v netbirdbuddy-cargo:/usr/local/cargo/registry $(IMAGE) bash
 
 clean:
-	rm -rf dist target
+	rm -rf dist target dashboard/dist
 
 clean-cache:
-	-$(CONTAINER) volume rm netbirdbuddy-cargo netbirdbuddy-rustup
+	-$(CONTAINER) volume rm netbirdbuddy-cargo netbirdbuddy-rustup netbirdbuddy-node-modules netbirdbuddy-npm
 
 # version manager (scripts/release.sh): checks branch, clean tree and origin before it changes
 # anything, asks before commit, tag and push

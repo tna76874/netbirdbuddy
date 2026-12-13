@@ -20,6 +20,8 @@ pub const DEFAULT_NETBIRD_VERSION: &str = "0.84.0";
 pub const DEFAULT_TRAEFIK_IMAGE: &str = "docker.io/library/traefik:v3.7.19";
 pub const DEFAULT_SOCAT_IMAGE: &str = "docker.io/alpine/socat:1.8.0.3";
 pub const DEFAULT_LEGO_IMAGE: &str = "docker.io/goacme/lego:v5.6.0";
+/// owns the network namespace of NetBird, proxy and watch (never restarts, like a k8s pod)
+pub const DEFAULT_PAUSE_IMAGE: &str = "registry.k8s.io/pause:3.10";
 /// lego's state below the state dir: account, certificates/<fqdn>.crt|.key
 pub const LEGO_DIR: &str = "lego";
 
@@ -85,10 +87,55 @@ pub struct Images {
     pub socat: String,
     #[serde(default = "default_lego")]
     pub lego: String,
+    #[serde(default = "default_pause")]
+    pub pause: String,
 }
 
 fn default_lego() -> String {
     DEFAULT_LEGO_IMAGE.into()
+}
+
+fn default_pause() -> String {
+    DEFAULT_PAUSE_IMAGE.into()
+}
+
+/// the watch service <name>-watch (src/assets/watch.sh): reconnects NetBird after an outage
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Watch {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default = "d_interval")]
+    pub interval_s: u32,
+    /// no connection although the hub answers: reconnect after this long
+    #[serde(default = "d_reconnect")]
+    pub reconnect_after_s: u32,
+    /// still none this long after the reconnect: restart the NetBird container
+    #[serde(default = "d_restart")]
+    pub restart_after_s: u32,
+}
+
+fn yes() -> bool {
+    true
+}
+fn d_interval() -> u32 {
+    10
+}
+fn d_reconnect() -> u32 {
+    15
+}
+fn d_restart() -> u32 {
+    90
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Watch {
+            enabled: true,
+            interval_s: d_interval(),
+            reconnect_after_s: d_reconnect(),
+            restart_after_s: d_restart(),
+        }
+    }
 }
 
 impl Default for Images {
@@ -98,6 +145,7 @@ impl Default for Images {
             traefik: DEFAULT_TRAEFIK_IMAGE.into(),
             socat: DEFAULT_SOCAT_IMAGE.into(),
             lego: DEFAULT_LEGO_IMAGE.into(),
+            pause: DEFAULT_PAUSE_IMAGE.into(),
         }
     }
 }
@@ -163,6 +211,13 @@ pub struct PeerConfig {
     /// middlewares and TLS settings of the peer's Traefik (`netbirdbuddy security`)
     #[serde(default)]
     pub security: crate::security::Security,
+    /// reconnect after an outage of the hub (compose service <name>-watch)
+    #[serde(default)]
+    pub watch: Watch,
+    /// profile backup: peer names that may store backups here (request backup.clients;
+    /// every peer in backup-clients may anyway)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_clients: Vec<String>,
 }
 
 /// what an ai-backend peer serves; the hub's AI gateway offers each model by this name
@@ -252,6 +307,14 @@ impl PeerConfig {
         format!("{}-proxy", self.name)
     }
 
+    pub fn ns_service(&self) -> String {
+        format!("{}-ns", self.name)
+    }
+
+    pub fn watch_service(&self) -> String {
+        format!("{}-watch", self.name)
+    }
+
     pub fn egress_service(&self) -> String {
         format!("{}-egress", self.name)
     }
@@ -294,6 +357,18 @@ impl PeerConfig {
             }
         }
         self.security.validate()?;
+        if !self.backup_clients.is_empty() && self.profile != Profile::Backup {
+            bail!("backup_clients: only for profile backup");
+        }
+        for c in &self.backup_clients {
+            check_label("backup_clients", c)?;
+            if c == &self.name {
+                bail!("backup_clients: {c} is this peer itself");
+            }
+        }
+        if self.watch.interval_s < 2 || self.watch.reconnect_after_s < self.watch.interval_s {
+            bail!("watch: interval_s at least 2, reconnect_after_s at least interval_s");
+        }
         if self.acme.resolvers.is_empty() {
             bail!("acme.resolvers is empty");
         }
@@ -471,6 +546,8 @@ pub mod tests {
             credentials: Credentials::default(),
             backend: None,
             security: Default::default(),
+            watch: Watch::default(),
+            backup_clients: vec![],
         }
     }
 

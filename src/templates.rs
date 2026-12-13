@@ -164,6 +164,33 @@ Template {
     ],
     credentials: None,
     backend: Some(crate::config::BackendKind::Ollama),
+},
+Template {
+    name: "restic-rest",
+    description: "restic REST server: backups of other peers and hosts inside the hub's NetBird network",
+    url: "https://github.com/restic/rest-server",
+    files: &[
+        File { path: "compose.yaml", content: include_str!("../templates/restic-rest/compose.yaml"), mode: 0o644 },
+    ],
+    dirs: &["data"],
+    questions: &[
+        Question { key: "APPEND_ONLY", prompt: "append-only: clients may add backups, never delete them (yes/no)", default: Some("yes"), secret: false },
+    ],
+    random_env: &[],
+    answer_env: &[("REST_OPTIONS", "REST_OPTIONS")],
+    empty_env: &[],
+    uid_env: None,
+    service: "rest-server",
+    port: 8000,
+    profile: Profile::Backup,
+    hostname: "backup",
+    next_steps: &[
+        "a user per client: docker compose exec rest-server create_user <client> <password>",
+        "clients: peers in the NetBird group backup-clients, single services by name (hub: scripts/peer-import … --backup-client <peer>)",
+        "on a client: netbirdbuddy backup repo add <name> rest:https://{{FQDN}}/<client>/ --env-file <file> (RESTIC_REST_USERNAME / RESTIC_REST_PASSWORD), then netbirdbuddy backup repo init <name>",
+    ],
+    credentials: None,
+    backend: None,
 }];
 
 pub fn find(name: &str) -> Result<&'static Template> {
@@ -231,6 +258,23 @@ pub fn derive(vars: &mut BTreeMap<String, String>) -> Result<()> {
         if !i.starts_with("https://") {
             bail!("OIDC issuer {i:?}: must start with https://");
         }
+    }
+    if let Some(a) = vars.get("APPEND_ONLY").cloned() {
+        let on = match a.trim().to_lowercase().as_str() {
+            "yes" | "y" | "ja" | "j" | "true" => true,
+            "no" | "n" | "nein" | "false" => false,
+            _ => bail!("append-only: {a:?}? answer yes or no"),
+        };
+        vars.insert("APPEND_ONLY".into(), if on { "on" } else { "off" }.into());
+        vars.insert(
+            "REST_OPTIONS".into(),
+            if on {
+                "--private-repos --append-only"
+            } else {
+                "--private-repos"
+            }
+            .into(),
+        );
     }
     if let Some(r) = vars.get("DEFAULT_ROLE") {
         if r != "user" && r != "pending" {
@@ -404,6 +448,27 @@ mod tests {
         assert!(derive(&mut bad).is_err());
         bad.insert("MODELS".into(), " , ".into());
         assert!(derive(&mut bad).is_err());
+    }
+
+    #[test]
+    fn restic_rest_renders() {
+        let t = find("restic-rest").unwrap();
+        assert_eq!(t.profile, Profile::Backup);
+        let mut v = BTreeMap::new();
+        v.insert("FQDN".to_string(), "backup.nb.example.org".to_string());
+        v.insert("APPEND_ONLY".to_string(), "yes".to_string());
+        derive(&mut v).unwrap();
+        assert_eq!(v["REST_OPTIONS"], "--private-repos --append-only");
+        let d = tempfile::tempdir().unwrap();
+        write(t, d.path(), &v).unwrap();
+        let p = crate::compose::Project::load(&d.path().join("compose.yaml")).unwrap();
+        let svc = p.service("rest-server").unwrap();
+        assert!(!svc.published && svc.ports == vec![8000]);
+        v.insert("APPEND_ONLY".into(), "no".into());
+        derive(&mut v).unwrap();
+        assert_eq!(v["REST_OPTIONS"], "--private-repos");
+        v.insert("APPEND_ONLY".into(), "maybe".into());
+        assert!(derive(&mut v).is_err());
     }
 
     #[test]

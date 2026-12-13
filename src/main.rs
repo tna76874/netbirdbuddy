@@ -4,9 +4,12 @@
 //! (compose.netbird.yml) with the NetBird client and a TLS proxy, gets the certificate by
 //! DNS-01 in a separate lego container and exports a peer request for the hub admin.
 
+mod backup;
 mod cert;
 mod compose;
 mod config;
+mod control;
+mod dashboard;
 mod dns;
 mod dnswire;
 mod dohfwd;
@@ -17,8 +20,10 @@ mod handover;
 mod overlay;
 mod profile;
 mod project;
+mod registry;
 mod runtime;
 mod security;
+mod service;
 mod templates;
 mod ui;
 mod update;
@@ -102,6 +107,49 @@ enum Cmd {
         #[arg(long)]
         purge: bool,
     },
+    /// Note this project in the list of peers of this machine (done by init/new/up itself)
+    Register,
+    /// Drop a peer from that list (its project stays as it is)
+    Unregister { name: String },
+    /// All peers of this machine with their state
+    Ls {
+        /// JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
+    /// Control registered peers by name: start, stop, restart, reconnect, status, logs
+    Ctl {
+        /// start, stop, restart, reconnect (NetBird down + up), status, logs
+        #[arg(value_parser = ["start", "stop", "restart", "reconnect", "status", "logs"])]
+        action: String,
+        /// peer names (netbirdbuddy ls)
+        names: Vec<String>,
+        /// all registered peers
+        #[arg(long)]
+        all: bool,
+        /// logs: lines per container
+        #[arg(long, default_value_t = 100)]
+        tail: u32,
+    },
+    /// Local web page to control all peers (default http://127.0.0.1:7979, only this machine)
+    Dashboard {
+        /// address:port (default from config, 127.0.0.1:7979)
+        #[arg(long)]
+        bind: Option<String>,
+    },
+    /// Optional: the dashboard as a systemd service, started at boot (install, uninstall, status)
+    Service {
+        #[arg(value_parser = ["install", "uninstall", "status"])]
+        action: String,
+        /// system service (sudo; for a device that only runs these peers) instead of a user service
+        #[arg(long)]
+        system: bool,
+    },
+    /// Backups of the peers with restic (local repository by default, any number of others)
+    Backup {
+        #[command(subcommand)]
+        cmd: BackupCmd,
+    },
     /// Security of the peer's Traefik: IP allow list, rate limit, extra login, headers, TLS
     Security {
         #[command(subcommand)]
@@ -142,6 +190,86 @@ enum DnsCmd {
     },
     /// Enter the credentials of the DNS provider (.netbirdbuddy/acme.env)
     Credentials,
+}
+
+#[derive(Subcommand)]
+enum BackupCmd {
+    /// Back up peers (default: this project) into the default repositories
+    Run {
+        /// peer names (default: the project in -C / the current directory)
+        names: Vec<String>,
+        #[arg(long)]
+        all: bool,
+        /// repository (repeatable; default: the repositories added with --default, else local)
+        #[arg(long)]
+        repo: Vec<String>,
+        /// do not stop the project for the backup
+        #[arg(long)]
+        live: bool,
+    },
+    /// List snapshots (of one peer, or all of netbirdbuddy)
+    Snapshots {
+        name: Option<String>,
+        #[arg(long, default_value = "local")]
+        repo: String,
+    },
+    /// Restore a peer: stops it, restores directory and volumes exactly, starts it
+    Restore {
+        name: String,
+        /// snapshot id or latest
+        #[arg(long, default_value = "latest")]
+        snapshot: String,
+        #[arg(long, default_value = "local")]
+        repo: String,
+        /// no question
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Thin out old snapshots (backup.keep: 7 daily, 4 weekly, 6 monthly), --prune frees space
+    Forget {
+        #[arg(long, default_value = "local")]
+        repo: String,
+        #[arg(long)]
+        prune: bool,
+    },
+    /// Restic repositories
+    Repo {
+        #[command(subcommand)]
+        cmd: RepoCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum RepoCmd {
+    List,
+    /// Add a repository: a path, rest:https://<user>:<pw>@<host>/<user>/, s3:…, sftp:…
+    Add {
+        name: String,
+        url: String,
+        /// password file (default ~/.config/netbirdbuddy/restic/<name>.pass, created)
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+        /// env file for the backend (RESTIC_REST_USERNAME/PASSWORD, AWS_*, …)
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        /// run restic in the network of this registered kernel peer (repository inside NetBird)
+        #[arg(long)]
+        via: Option<String>,
+        /// CA certificate (PEM) of a server with its own CA
+        #[arg(long)]
+        cacert: Option<PathBuf>,
+        /// back up into it by default
+        #[arg(long)]
+        default: bool,
+    },
+    Remove {
+        name: String,
+    },
+    /// Create the repository (password file first; nothing happens when it exists)
+    Init {
+        #[arg(default_value = "local")]
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -269,6 +397,7 @@ fn run(cli: Cli) -> Result<()> {
             for n in project::apply(&dir, &cfg)? {
                 println!("note: {n}");
             }
+            registry::note(&dir, &cfg);
             println!("{} written", config::OVERLAY_FILE);
             Ok(())
         }
@@ -412,11 +541,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Up => {
             let cfg = config::load(&dir)?;
             project::apply(&dir, &cfg)?;
-            let rt = runtime::detect()?;
-            let st = rt.compose(&dir).args(["up", "-d"]).status()?;
-            if !st.success() {
-                bail!("{} compose up failed", rt.bin());
-            }
+            registry::note(&dir, &cfg);
+            print!("{}", control::up(runtime::detect()?, &dir)?);
             Ok(())
         }
         Cmd::Status => status(&dir),
@@ -428,9 +554,46 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Security { cmd } => security_cmd(&dir, cmd.unwrap_or(SecurityCmd::Show)),
+        Cmd::Register => {
+            let cfg = config::load(&dir)?;
+            let mut r = registry::load()?;
+            r.add(&cfg.name, &dir)?;
+            registry::save(&r)?;
+            println!(
+                "{} registered ({})",
+                cfg.name,
+                std::fs::canonicalize(&dir)?.display()
+            );
+            Ok(())
+        }
+        Cmd::Unregister { name } => {
+            let mut r = registry::load()?;
+            if !r.remove(&name) {
+                bail!("no peer {name:?} (netbirdbuddy ls)");
+            }
+            registry::save(&r)?;
+            println!("{name} removed from the list (the project itself is unchanged)");
+            Ok(())
+        }
+        Cmd::Ls { json } => ls(json),
+        Cmd::Ctl {
+            action,
+            names,
+            all,
+            tail,
+        } => ctl(&action, &names, all, tail),
+        Cmd::Dashboard { bind } => {
+            let mut c = runtime::load_global_checked()?.dashboard;
+            if let Some(b) = bind {
+                c.bind = b;
+            }
+            dashboard::serve(runtime::detect()?, &c)
+        }
+        Cmd::Service { action, system } => service::run(&action, system),
+        Cmd::Backup { cmd } => backup_cmd(&dir, cmd),
         Cmd::Config { cmd } => match cmd {
             ConfigCmd::Runtime { value } => {
-                let mut g = runtime::load_global();
+                let mut g = runtime::load_global_checked()?;
                 match value {
                     None => println!("{:?}", g.runtime),
                     Some(v) => {
@@ -659,6 +822,8 @@ fn init(dir: &Path, a: &InitArgs, preset: Option<&templates::Template>) -> Resul
         credentials: config::Credentials::default(),
         backend: None,
         security: Default::default(),
+        watch: Default::default(),
+        backup_clients: vec![],
     };
     let mut cfg = cfg;
     // a template sets its backend itself (new_from_template)
@@ -768,6 +933,7 @@ fn import_handover(dir: &Path, file: &Path) -> Result<()> {
 
 fn finish(dir: &Path, cfg: &PeerConfig, a: &InitArgs) -> Result<()> {
     let notes = project::apply(dir, cfg)?;
+    registry::note(dir, cfg);
     if cfg.acme.provider != "manual" && ui::interactive() && !a.yes {
         credentials(dir, cfg, false)?;
     }
@@ -996,6 +1162,276 @@ fn credentials(dir: &Path, cfg: &PeerConfig, required: bool) -> Result<()> {
     envfile::set(&path, &refs, 0o600)?;
     println!("stored in {} (0600)", path.display());
     Ok(())
+}
+
+fn ls(json: bool) -> Result<()> {
+    let reg = registry::load()?;
+    if reg.peers.is_empty() {
+        println!("no peers on this machine yet (netbirdbuddy init / new, or netbirdbuddy register -C <dir>)");
+        return Ok(());
+    }
+    let rt = runtime::detect()?;
+    let st: Vec<control::PeerStatus> = std::thread::scope(|s| {
+        let hs: Vec<_> = reg
+            .peers
+            .iter()
+            .map(|e| s.spawn(move || control::status(rt, e)))
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    if json {
+        println!("{}", serde_json::to_string_pretty(&st)?);
+        return Ok(());
+    }
+    println!(
+        "{:<16} {:<9} {:<12} {:<36} DETAIL",
+        "NAME", "STATE", "PROFILE", "ADDRESS"
+    );
+    for p in &st {
+        println!(
+            "{:<16} {:<9} {:<12} {:<36} {}{}",
+            p.name,
+            p.state,
+            p.profile,
+            if p.fqdn.is_empty() {
+                "-".to_string()
+            } else {
+                format!("https://{}", p.fqdn)
+            },
+            p.detail,
+            if p.state == "up" && !p.watched {
+                " (no watch)"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(())
+}
+
+fn ctl(action: &str, names: &[String], all: bool, tail: u32) -> Result<()> {
+    let mut reg = registry::load()?;
+    let targets: Vec<registry::Entry> = if all {
+        reg.peers.clone()
+    } else {
+        if names.is_empty() {
+            bail!("which peer? names or --all (netbirdbuddy ls)");
+        }
+        names
+            .iter()
+            .map(|n| reg.get(n).cloned())
+            .collect::<Result<_>>()?
+    };
+    let rt = runtime::detect()?;
+    let mut failed = 0;
+    for e in &targets {
+        let res = (|| -> Result<()> {
+            let cfg = config::load(&e.dir)?;
+            match action {
+                "start" => {
+                    print!("{}", control::start(rt, &e.dir, &cfg)?);
+                    reg.get_mut(&e.name)?.stopped = false;
+                }
+                "stop" => {
+                    print!("{}", control::stop(rt, &e.dir)?);
+                    reg.get_mut(&e.name)?.stopped = true;
+                }
+                "restart" => print!("{}", control::restart(rt, &e.dir)?),
+                "reconnect" => control::reconnect(rt, &e.dir, &cfg)?,
+                "logs" => print!("{}", control::logs(rt, &e.dir, tail, None)?),
+                _ => {
+                    let s = control::status(rt, e);
+                    println!("{:<9} {}", s.state, s.detail);
+                    for c in &s.containers {
+                        println!(
+                            "  {:<24} {}{}",
+                            c.service,
+                            c.state,
+                            if c.health.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", c.health)
+                            }
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                if action != "status" && action != "logs" {
+                    println!("{}: {action} done", e.name);
+                }
+            }
+            Err(err) => {
+                failed += 1;
+                eprintln!("{}: {err:#}", e.name);
+            }
+        }
+    }
+    registry::save(&reg)?;
+    if failed > 0 {
+        bail!("{failed} of {} failed", targets.len());
+    }
+    Ok(())
+}
+
+fn backup_cmd(dir: &Path, cmd: BackupCmd) -> Result<()> {
+    let mut g = runtime::load_global_checked()?;
+    let mut print = |l: &str| println!("{l}");
+    match cmd {
+        BackupCmd::Repo { cmd } => match cmd {
+            RepoCmd::List => {
+                for r in g.backup.effective()? {
+                    let def = g.backup.defaults().contains(&r.name);
+                    println!(
+                        "{:<12} {}{}{}",
+                        r.name,
+                        r.display_url(),
+                        r.via
+                            .as_ref()
+                            .map(|v| format!("  (via peer {v})"))
+                            .unwrap_or_default(),
+                        if def { "  [default]" } else { "" }
+                    );
+                }
+                Ok(())
+            }
+            RepoCmd::Add {
+                name,
+                url,
+                password_file,
+                env_file,
+                via,
+                cacert,
+                default,
+            } => {
+                if let Some(v) = &via {
+                    registry::load()?.get(v)?;
+                }
+                g.backup.add(backup::Repo {
+                    name: name.clone(),
+                    url,
+                    password_file,
+                    env_file,
+                    via,
+                    cacert: cacert.map(|c| c.canonicalize()).transpose()?,
+                })?;
+                if default {
+                    // the local repository stays a target
+                    g.backup.default_repos = g.backup.defaults();
+                    g.backup.default_repos.push(name.clone());
+                }
+                runtime::save_global(&g)?;
+                println!(
+                    "repository {name} added; create it: netbirdbuddy backup repo init {name}"
+                );
+                Ok(())
+            }
+            RepoCmd::Remove { name } => {
+                let n = g.backup.repos.len();
+                g.backup.repos.retain(|r| r.name != name);
+                g.backup.default_repos.retain(|r| r != &name);
+                if n == g.backup.repos.len() {
+                    bail!("no repository {name:?}");
+                }
+                runtime::save_global(&g)?;
+                println!("repository {name} removed from the list (its data stays where it is)");
+                Ok(())
+            }
+            RepoCmd::Init { name } => {
+                let repo = g.backup.find(&name)?;
+                backup::init(runtime::detect()?, &g.backup, &repo, &mut print)
+            }
+        },
+        BackupCmd::Run {
+            names,
+            all,
+            repo,
+            live,
+        } => {
+            let reg = registry::load()?;
+            let targets: Vec<(PathBuf, PeerConfig)> = if all {
+                reg.peers
+                    .iter()
+                    .map(|e| Ok((e.dir.clone(), config::load(&e.dir)?)))
+                    .collect::<Result<_>>()?
+            } else if names.is_empty() {
+                vec![(dir.to_path_buf(), config::load(dir)?)]
+            } else {
+                names
+                    .iter()
+                    .map(|n| {
+                        let (e, c) = registry::open(n)?;
+                        Ok((e.dir, c))
+                    })
+                    .collect::<Result<_>>()?
+            };
+            let repos = g.backup.selected(&repo)?;
+            let rt = runtime::detect()?;
+            let mut failed = vec![];
+            for (d, c) in &targets {
+                for r in &repos {
+                    if let Err(e) = backup::backup_peer(rt, &g.backup, r, d, c, live, &mut print) {
+                        eprintln!("{} -> {}: {e:#}", c.name, r.name);
+                        failed.push(format!("{} -> {}", c.name, r.name));
+                    }
+                }
+            }
+            if !failed.is_empty() {
+                bail!("failed: {}", failed.join(", "));
+            }
+            Ok(())
+        }
+        BackupCmd::Snapshots { name, repo } => {
+            let r = g.backup.find(&repo)?;
+            let s = backup::snapshots(runtime::detect()?, &g.backup, &r, name.as_deref())?;
+            println!("{:<10} {:<26} {:<16} HOST", "ID", "TIME", "PEER");
+            for x in s {
+                println!(
+                    "{:<10} {:<26} {:<16} {}",
+                    x.short_id,
+                    x.time.get(..19).unwrap_or(&x.time),
+                    backup::peer_of(&x).unwrap_or("?"),
+                    x.hostname
+                );
+            }
+            Ok(())
+        }
+        BackupCmd::Restore {
+            name,
+            snapshot,
+            repo,
+            yes,
+        } => {
+            let (e, c) = registry::open(&name)?;
+            let r = g.backup.find(&repo)?;
+            if !yes
+                && !ui::confirm(
+                    &format!(
+                        "restore {name} from {snapshot} ({repo})? Its current data is replaced                          (files that are not in the snapshot are deleted)"
+                    ),
+                    false,
+                )?
+            {
+                bail!("not restored");
+            }
+            backup::restore_peer(
+                runtime::detect()?,
+                &g.backup,
+                &r,
+                &e.dir,
+                &c,
+                &snapshot,
+                &mut print,
+            )
+        }
+        BackupCmd::Forget { repo, prune } => {
+            let r = g.backup.find(&repo)?;
+            backup::forget(runtime::detect()?, &g.backup, &r, prune, &mut print)
+        }
+    }
 }
 
 fn security_cmd(dir: &Path, cmd: SecurityCmd) -> Result<()> {

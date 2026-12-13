@@ -13,6 +13,10 @@ pub const AGENTGATEWAY_PEER_GROUP: &str = "svc-agentgateway";
 pub const AGENTGATEWAY_CLIENT_GROUP: &str = "agentgateway-clients";
 /// host name of the AI gateway in the NetBird DNS domain
 pub const AGENTGATEWAY_HOSTNAME: &str = "ai";
+/// NetBird peer group of all backup servers (hub: scripts/peer-import, profile backup)
+pub const BACKUP_SERVER_GROUP: &str = "backup-servers";
+/// NetBird peer group whose members may back up to every backup server
+pub const BACKUP_CLIENT_GROUP: &str = "backup-clients";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -26,13 +30,16 @@ pub enum Profile {
     AiFrontend,
     /// reached only by the peer groups listed by the hub admin
     Internal,
+    /// a backup server (restic REST): only backup clients reach it
+    Backup,
 }
 
-pub const ALL: [Profile; 4] = [
+pub const ALL: [Profile; 5] = [
     Profile::Web,
     Profile::AiBackend,
     Profile::AiFrontend,
     Profile::Internal,
+    Profile::Backup,
 ];
 
 impl fmt::Display for Profile {
@@ -42,6 +49,7 @@ impl fmt::Display for Profile {
             Profile::AiBackend => "ai-backend",
             Profile::AiFrontend => "ai-frontend",
             Profile::Internal => "internal",
+            Profile::Backup => "backup",
         })
     }
 }
@@ -53,7 +61,7 @@ impl std::str::FromStr for Profile {
             .copied()
             .find(|p| p.to_string() == s)
             .ok_or_else(|| {
-                format!("unknown profile {s:?} (web, ai-backend, ai-frontend, internal)")
+                format!("unknown profile {s:?} (web, ai-backend, ai-frontend, internal, backup)")
             })
     }
 }
@@ -89,6 +97,7 @@ impl Profile {
                 "AI chat UI: users reach it, it reaches the AI gateway with an API key from the hub"
             }
             Profile::Internal => "only peer groups chosen by the hub admin reach it",
+            Profile::Backup => "backup server (restic REST): only backup clients reach it, no user",
         }
     }
 
@@ -105,6 +114,9 @@ impl Profile {
         let mut g = vec![own.to_string()];
         if *self == Profile::AiFrontend {
             g.push(AGENTGATEWAY_CLIENT_GROUP.into());
+        }
+        if *self == Profile::Backup {
+            g.push(BACKUP_SERVER_GROUP.into());
         }
         g
     }
@@ -134,6 +146,12 @@ impl Profile {
                 "peer groups chosen by the hub admin",
                 vec![Source::AdminDecides],
             )],
+            Profile::Backup => vec![to_self(
+                "backup clients store their backups (all in backup-clients, more by name)",
+                vec![Source::PeerGroup {
+                    group: BACKUP_CLIENT_GROUP.into(),
+                }],
+            )],
         }
     }
 
@@ -141,6 +159,10 @@ impl Profile {
     pub fn hub_tasks(&self, fqdn: &str, dns_domain: &str) -> Vec<String> {
         match self {
             Profile::Web | Profile::Internal => vec![],
+            Profile::Backup => vec![format!(
+                "backup clients: peers in {BACKUP_CLIENT_GROUP} reach https://{fqdn} (TCP 443); single \
+                 services by name with scripts/peer-import … --backup-client <peer>"
+            )],
             // without backend: in peer.yml (then the hub enters the models itself)
             Profile::AiBackend => vec![format!(
                 "agentgateway: a moderator adds a provider with the base URL https://{fqdn}/v1 \
@@ -177,6 +199,20 @@ mod tests {
             }]
         );
         assert_eq!(r[0].destination, "svc-ollama");
+    }
+
+    #[test]
+    fn backup_only_from_clients() {
+        let r = Profile::Backup.access("svc-backup");
+        assert_eq!(
+            r[0].sources,
+            vec![Source::PeerGroup {
+                group: BACKUP_CLIENT_GROUP.into()
+            }]
+        );
+        let g = Profile::Backup.peer_groups("svc-backup");
+        assert_eq!(g, ["svc-backup", BACKUP_SERVER_GROUP]);
+        assert_eq!(Profile::Backup.mode(), ClientMode::Netstack);
     }
 
     #[test]

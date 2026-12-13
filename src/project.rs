@@ -79,6 +79,11 @@ pub fn apply(dir: &Path, cfg: &PeerConfig) -> Result<Vec<String>> {
         }
     }
     write_route(dir, cfg)?;
+    fsutil::write_atomic(
+        &state.join(overlay::WATCH_SCRIPT),
+        overlay::WATCH_SH.as_bytes(),
+        Some(0o644),
+    )?;
     // mounted by the proxy: must exist before compose up, or docker creates it as root
     let certs = state.join(crate::config::LEGO_DIR).join("certificates");
     fs::create_dir_all(&certs)?;

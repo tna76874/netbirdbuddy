@@ -37,6 +37,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      # no docker on macOS runners: the dashboard page with Node directly (same lock file)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26.15.0"
+      - run: npm ci --no-fund --no-audit && npm run build
+        working-directory: dashboard
       - run: |
           mkdir -p dist
           for t in x86_64-apple-darwin aarch64-apple-darwin; do

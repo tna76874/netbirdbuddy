@@ -1,0 +1,28 @@
+# restic REST server (https://github.com/restic/rest-server), created by
+# `netbirdbuddy new restic-rest`. A backup server in the hub's NetBird network: no published
+# ports, netbirdbuddy makes it a peer (profile backup) at https://{{FQDN}}, reached only by
+# backup clients (NetBird group backup-clients, or single peers the hub admin names).
+#
+#   users:   one per client, each with its own repository (--private-repos):
+#              docker compose exec rest-server create_user <client> <password>
+#              docker compose exec rest-server delete_user <client>
+#   client:  netbirdbuddy backup repo add <name> rest:https://{{FQDN}}/<client>/ \
+#              --env-file <file with RESTIC_REST_USERNAME=<client> and RESTIC_REST_PASSWORD=…>
+#            (from a peer in kernel mode: --via <peer>; from a host in backup-clients: directly)
+#   append-only ({{APPEND_ONLY}}): clients can add backups but never delete or change them –
+#            a compromised client cannot destroy its history. Thin out on this machine:
+#              docker run --rm -v ./data/<client>:/repo docker.io/restic/restic:0.20.0 \
+#                -r /repo forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune
+#   start:   docker compose up -d        (COMPOSE_FILE in .env adds the NetBird overlay)
+services:
+  rest-server:
+    image: docker.io/restic/rest-server:0.15.0
+    restart: unless-stopped
+    expose: ["8000"]
+    volumes:
+      - type: bind
+        source: ./data
+        target: /data
+    environment:
+      # --private-repos: a user only reaches /<user>/; TLS ends at the netbirdbuddy proxy
+      OPTIONS: ${REST_OPTIONS:?run netbirdbuddy new}
