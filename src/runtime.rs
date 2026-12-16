@@ -106,11 +106,21 @@ impl Runtime {
         }
     }
 
-    /// bind mount option suffix (SELinux relabel on podman)
+    /// private bind mount label (SELinux relabel on podman)
     pub fn mount_suffix(&self, ro: bool) -> &'static str {
         match (self, ro) {
             (Runtime::Podman, true) => ":ro,Z",
             (Runtime::Podman, false) => ":Z",
+            (Runtime::Docker, true) => ":ro",
+            (Runtime::Docker, false) => "",
+        }
+    }
+
+    /// shared bind mount label for paths used by more than one container
+    pub fn shared_mount_suffix(&self, ro: bool) -> &'static str {
+        match (self, ro) {
+            (Runtime::Podman, true) => ":ro,z",
+            (Runtime::Podman, false) => ":z",
             (Runtime::Docker, true) => ":ro",
             (Runtime::Docker, false) => "",
         }
@@ -152,4 +162,19 @@ pub fn detect() -> Result<Runtime> {
         bail!("{} is configured but not installed", rt.bin());
     }
     Ok(rt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selinux_mount_suffixes() {
+        assert_eq!(Runtime::Podman.mount_suffix(false), ":Z");
+        assert_eq!(Runtime::Podman.mount_suffix(true), ":ro,Z");
+        assert_eq!(Runtime::Podman.shared_mount_suffix(false), ":z");
+        assert_eq!(Runtime::Podman.shared_mount_suffix(true), ":ro,z");
+        assert_eq!(Runtime::Docker.shared_mount_suffix(false), "");
+        assert_eq!(Runtime::Docker.shared_mount_suffix(true), ":ro");
+    }
 }

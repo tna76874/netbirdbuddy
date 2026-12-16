@@ -341,7 +341,7 @@ pub fn services(cfg: &PeerConfig) -> Vec<(String, Value)> {
         ("restart", s("unless-stopped")),
         ("env_file", seq([format!("{STATE_DIR}/{ID_ENV}")])),
         ("environment", map(env)),
-        ("volumes", seq([format!("{}:/app/data", volume(cfg))])),
+        ("volumes", seq([format!("{}:/app/data:Z", volume(cfg))])),
         (
             "healthcheck",
             map(vec![

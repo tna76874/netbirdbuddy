@@ -470,7 +470,7 @@ fn lego_command(
     c.arg("-v").arg(format!(
         "{}:/data{}",
         lego_abs.display(),
-        rt.mount_suffix(false)
+        rt.shared_mount_suffix(false)
     ));
     if !manual {
         c.arg("--env-file").arg(&env_file);

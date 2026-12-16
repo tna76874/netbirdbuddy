@@ -199,11 +199,11 @@ pub fn traefik_args(cfg: &PeerConfig) -> Vec<String> {
 pub fn traefik_volumes(cfg: &PeerConfig) -> Vec<String> {
     let mut v = vec![];
     if cfg.logging.access {
-        v.push(format!("{}:{LOG_DIR}", logs_volume(cfg)));
+        v.push(format!("{}:{LOG_DIR}:z", logs_volume(cfg)));
     }
     if cfg.crowdsec.enabled {
         v.push(format!(
-            "./{STATE_DIR}/{DIR}/bouncer.key:{BOUNCER_KEY_MOUNT}:ro"
+            "./{STATE_DIR}/{DIR}/bouncer.key:{BOUNCER_KEY_MOUNT}:ro,Z"
         ));
     }
     v
@@ -238,7 +238,7 @@ pub fn middleware(cfg: &PeerConfig) -> (String, Value) {
 pub fn services(cfg: &PeerConfig) -> Vec<(String, Value)> {
     let ns = format!("service:{}", cfg.ns_service());
     let env_file = seq([format!("{STATE_DIR}/{ENV}")]);
-    let conf = |f: &str, to: &str| format!("./{STATE_DIR}/{DIR}/{f}:{to}:ro");
+    let conf = |f: &str, to: &str| format!("./{STATE_DIR}/{DIR}/{f}:{to}:ro,Z");
     let crowdsec = map(vec![
         ("image", s(&cfg.images.crowdsec)),
         ("network_mode", s(&ns)),
@@ -264,11 +264,14 @@ pub fn services(cfg: &PeerConfig) -> Vec<(String, Value)> {
             "volumes",
             seq([
                 format!(
-                    "{}:/var/lib/crowdsec/data",
+                    "{}:/var/lib/crowdsec/data:Z",
                     crate::datadir::mount("crowdsec-db")
                 ),
-                format!("{}:/etc/crowdsec", crate::datadir::mount("crowdsec-config")),
-                format!("{}:{LOG_DIR}:ro", logs_volume(cfg)),
+                format!(
+                    "{}:/etc/crowdsec:Z",
+                    crate::datadir::mount("crowdsec-config")
+                ),
+                format!("{}:{LOG_DIR}:ro,z", logs_volume(cfg)),
                 conf("acquis.yaml", "/etc/crowdsec/acquis.d/netbirdbuddy.yaml"),
                 conf("config.yaml.local", "/etc/crowdsec/config.yaml.local"),
                 conf("profiles.yaml", "/etc/crowdsec/profiles.yaml"),
@@ -310,7 +313,7 @@ pub fn services(cfg: &PeerConfig) -> Vec<(String, Value)> {
         (
             "volumes",
             seq([format!(
-                "{}:/app/data",
+                "{}:/app/data:Z",
                 crate::datadir::mount("crowdsec-ui")
             )]),
         ),
@@ -1215,7 +1218,7 @@ mod tests {
         assert!(!traefik_args(&cfg).iter().any(|x| x.contains("plugins")));
         assert_eq!(
             traefik_volumes(&cfg),
-            vec!["./.netbirdbuddy/data/logs:/var/log/netbirdbuddy"]
+            vec!["./.netbirdbuddy/data/logs:/var/log/netbirdbuddy:z"]
         );
     }
 

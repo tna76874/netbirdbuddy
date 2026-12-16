@@ -302,7 +302,7 @@ impl Restic {
 
     pub fn mount(mut self, src: &str, dst: &str, ro: bool) -> Self {
         self.mounts
-            .push(format!("{src}:{dst}{}", self.rt.mount_suffix(ro)));
+            .push(format!("{src}:{dst}{}", self.rt.shared_mount_suffix(ro)));
         self
     }
 

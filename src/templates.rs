@@ -88,6 +88,7 @@ pub const TEMPLATES: &[Template] = &[Template {
     hostname: "adsum",
     next_steps: &[
         "identity provider: client with redirect URI https://{{FQDN}}/api/auth/callback (the users' browsers reach it, adsum reaches the issuer over the internet)",
+        "rootless Podman on Silverblue: the data mounts use :Z for SELinux; if ./postgres has wrong ownership, run `podman unshare chown -R 999:999 ./postgres`",
     ],
     credentials: None,
     backend: None,
@@ -368,6 +369,17 @@ mod tests {
         let p = crate::compose::Project::load(&d.path().join("compose.yaml")).unwrap();
         let svc = p.service("adsum").unwrap();
         assert!(!svc.published && svc.ports == vec![8080]);
+        let compose: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(d.path().join("compose.yaml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            compose["services"]["adsum"]["volumes"][0].as_str(),
+            Some("./data:/data:Z")
+        );
+        assert_eq!(
+            compose["services"]["postgres"]["volumes"][0].as_str(),
+            Some("./postgres:/var/lib/postgresql/data:Z")
+        );
         // a second run must not overwrite anything
         assert!(write(t, d.path(), &vars()).is_err());
     }

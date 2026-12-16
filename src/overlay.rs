@@ -179,7 +179,7 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
         ("restart", s("unless-stopped")),
         ("env_file", seq([format!("{STATE_DIR}/{NETBIRD_ENV}")])),
         ("environment", map(env)),
-        ("volumes", seq([format!("{state_vol}:/var/lib/netbird")])),
+        ("volumes", seq([format!("{state_vol}:/var/lib/netbird:z")])),
         (
             "healthcheck",
             map(vec![
@@ -218,8 +218,8 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
     ];
     cmd.extend(crate::crowdsec::traefik_args(cfg));
     let mut proxy_vols = vec![
-        format!("./{STATE_DIR}/{TRAEFIK_DIR}:/etc/traefik/dynamic:ro"),
-        format!("./{STATE_DIR}/{LEGO_DIR}/certificates:{CERT_MOUNT}:ro"),
+        format!("./{STATE_DIR}/{TRAEFIK_DIR}:/etc/traefik/dynamic:ro,Z"),
+        format!("./{STATE_DIR}/{LEGO_DIR}/certificates:{CERT_MOUNT}:ro,z"),
     ];
     proxy_vols.extend(crate::crowdsec::traefik_volumes(cfg));
     let proxy_svc = map(vec![
@@ -238,12 +238,12 @@ pub fn render(cfg: &PeerConfig, project: &Project) -> Result<String> {
     if cfg.watch.enabled {
         let w = &cfg.watch;
         let mut watch_vols = vec![
-            format!("{state_vol}:/var/lib/netbird"),
-            format!("./{STATE_DIR}/{WATCH_SCRIPT}:/watch/watch.sh:ro"),
+            format!("{state_vol}:/var/lib/netbird:z"),
+            format!("./{STATE_DIR}/{WATCH_SCRIPT}:/watch/watch.sh:ro,Z"),
         ];
         if cfg.logging.access {
             watch_vols.push(format!(
-                "{}:{}",
+                "{}:{}:z",
                 crate::crowdsec::logs_volume(cfg),
                 crate::crowdsec::LOG_DIR
             ));
@@ -511,11 +511,25 @@ networks:
         assert!(doc.get("volumes").is_none());
         assert_eq!(
             doc["services"]["wiki-id"]["volumes"][0].as_str(),
-            Some("./.netbirdbuddy/data/gate:/app/data")
+            Some("./.netbirdbuddy/data/gate:/app/data:Z")
         );
         assert_eq!(
             doc["services"]["nb-wiki"]["volumes"][0].as_str(),
-            Some("./.netbirdbuddy/data/netbird:/var/lib/netbird")
+            Some("./.netbirdbuddy/data/netbird:/var/lib/netbird:z")
+        );
+        assert!(doc["services"]["wiki-proxy"]["volumes"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("./.netbirdbuddy/traefik:/etc/traefik/dynamic:ro,Z")));
+        assert!(doc["services"]["wiki-proxy"]["volumes"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("./.netbirdbuddy/lego/certificates:/certs:ro,z")));
+        assert_eq!(
+            doc["services"]["wiki-watch"]["volumes"][1].as_str(),
+            Some("./.netbirdbuddy/watch.sh:/watch/watch.sh:ro,Z")
         );
         let mut off = sample();
         off.watch.enabled = false;
@@ -595,18 +609,22 @@ networks:
         let vols = sv["wiki-proxy"]["volumes"].as_sequence().unwrap();
         assert!(vols
             .iter()
-            .any(|v| v.as_str() == Some("./.netbirdbuddy/data/logs:/var/log/netbirdbuddy")));
+            .any(|v| v.as_str() == Some("./.netbirdbuddy/data/logs:/var/log/netbirdbuddy:z")));
         assert_eq!(
             sv["wiki-watch"]["environment"]["WATCH_DEVICES_LOG"].as_str(),
             Some("/var/log/netbirdbuddy/devices.log")
         );
         let cs = sv["wiki-crowdsec"]["volumes"].as_sequence().unwrap();
         for v in [
-            "./.netbirdbuddy/data/crowdsec-db:/var/lib/crowdsec/data",
-            "./.netbirdbuddy/data/crowdsec-config:/etc/crowdsec",
+            "./.netbirdbuddy/data/crowdsec-db:/var/lib/crowdsec/data:Z",
+            "./.netbirdbuddy/data/crowdsec-config:/etc/crowdsec:Z",
         ] {
             assert!(cs.iter().any(|x| x.as_str() == Some(v)), "{v}");
         }
+        assert!(vols.iter().any(|v| v.as_str()
+            == Some(
+                "./.netbirdbuddy/crowdsec/bouncer.key:/etc/traefik/crowdsec-bouncer.key:ro,Z"
+            )));
         assert!(doc.get("volumes").is_none());
         c.crowdsec.enabled = false;
         c.logging.access = false;

@@ -355,6 +355,11 @@ Everything of a peer lives in its project folder. netbirdbuddy's own data is bin
 and passkeys), `logs` (request log), `crowdsec-*`; the templates keep the app's data in folders
 next to `compose.yaml` (`./data`, `./postgres`, ...). No named volumes.
 
+The generated NetBird overlay adds SELinux relabel options to its bind mounts (`:Z` for private
+paths and `:z` for paths shared by services). Podman applies those labels when containers are
+created; `netbirdbuddy apply` regenerates the overlay and `netbirdbuddy up` recreates changed
+containers.
+
 Peers of an older netbirdbuddy had named volumes (`<name>-netbird`, `<name>-gate`, ...). The next
 `apply` or start copies each into its folder once, owners kept (the NetBird identity must not get
 lost: the one-off setup key is used up), and names the old volumes that can then be removed
